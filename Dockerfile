@@ -77,7 +77,7 @@ RUN CGO_ENABLED=0 go build -ldflags "-X main.version=${BUILD_VERSION}" -o /sipco
 
 # ---------- Stage 4: runtime enxuto ----------
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=opus /opt/libopus_mlow.so /usr/local/lib/libopus_mlow.so
 RUN ldconfig
@@ -92,4 +92,4 @@ ARG BUILD_REV=dev
 LABEL org.opencontainers.image.revision=$BUILD_REV
 EXPOSE 8080 50000
 ENTRYPOINT ["wacalls"]
-CMD ["-addr", ":8080", "-static", "/app/client/dist", "-db", "/data/wacalls.db"]
+CMD ["-addr", ":8080", "-static", "/app/client/dist"]
