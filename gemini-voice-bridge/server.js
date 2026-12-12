@@ -1,6 +1,7 @@
 import http from "node:http";
 import { GoogleGenAI } from "@google/genai";
 import WebSocket from "ws";
+import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 
 const {
   GEMINI_API_KEY,
@@ -20,6 +21,7 @@ if (!GEMINI_API_KEY || !ASTRACALLS_BASE_URL || !ASTRACALLS_API_KEY) {
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 const active = new Map();
+let pendingCall = false;
 let sessionId = ASTRACALLS_SESSION_ID;
 
 const json = (res, status, body) => {
@@ -44,19 +46,12 @@ async function resolveSession() {
   console.log("Sessão AstraCalls selecionada:", sessionId);
   return sessionId;
 }
-function resample24to16(input) {
-  const src = new Int16Array(input.buffer, input.byteOffset, Math.floor(input.byteLength / 2));
-  const outLength = Math.floor(src.length * 2 / 3);
-  const out = Buffer.alloc(outLength * 2);
-  for (let i = 0; i < outLength; i++) {
-    const pos = i * 1.5, lo = Math.floor(pos), hi = Math.min(lo + 1, src.length - 1), frac = pos - lo;
-    out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(src[lo] * (1 - frac) + src[hi] * frac))), i * 2);
-  }
-  return out;
-}
 async function runCall(callId) {
   if (active.has(callId)) return;
   const sid = await resolveSession();
+  const playout = new PcmPlayout();
+  let astra;
+  let timer;
   const gemini = await ai.live.connect({
     model: GEMINI_MODEL,
     config: {
@@ -69,19 +64,15 @@ async function runCall(callId) {
     },
     callbacks: {
       onmessage: (message) => {
-        if (message.serverContent?.interrupted) {
-          if (astra.readyState === WebSocket.OPEN) astra.send(JSON.stringify({ type: "clear" }));
-        }
+        if (message.serverContent?.interrupted) playout.interrupt();
         const parts = message.serverContent?.modelTurn?.parts || [];
         for (const part of parts) {
           const data = part.inlineData?.data;
-          if (data && astra.readyState === WebSocket.OPEN) {
-            const pcm24 = Buffer.from(data, "base64");
-            astra.send(resample24to16(pcm24), { binary: true });
+          if (data && (!part.inlineData.mimeType || part.inlineData.mimeType.startsWith("audio/pcm"))) {
+            playout.push(Buffer.from(data, "base64"));
           }
         }
-        if (message.serverContent?.outputTranscription?.text) console.log("Gemini:", message.serverContent.outputTranscription.text);
-        if (message.serverContent?.inputTranscription?.text) console.log("Cliente:", message.serverContent.inputTranscription.text);
+        if (message.serverContent?.turnComplete || message.serverContent?.generationComplete) playout.finish();
       },
       onerror: (err) => console.error("Gemini Live:", err.message || err),
       onclose: (event) => console.log("Gemini Live encerrado:", event?.reason || event?.code)
@@ -92,12 +83,17 @@ async function runCall(callId) {
   astraUrl.protocol = astraUrl.protocol === "https:" ? "wss:" : "ws:";
   astraUrl.searchParams.set("apiKey", ASTRACALLS_API_KEY);
   astraUrl.searchParams.set("events", "1");
-  const astra = new WebSocket(astraUrl, "pcm16");
-  const state = { astra, gemini, closed: false };
+  astra = new WebSocket(astraUrl, "pcm16");
+  const state = { astra, gemini, playout, closed: false, stopPlayout: () => clearInterval(timer) };
   active.set(callId, state);
   astra.on("open", () => {
-    console.log("Áudio conectado para chamada", callId);
-    gemini.sendRealtimeInput({ text: "Atenda o cliente agora. Cumprimente-o brevemente e pergunte como pode ajudar." });
+    console.log("Áudio conectado para chamada", callId, "PCM paced 60ms");
+    timer = setInterval(() => {
+      if (astra.readyState !== WebSocket.OPEN || astra.bufferedAmount > 1920) return;
+      const frame = playout.nextFrame();
+      if (frame) astra.send(frame, { binary: true });
+    }, FRAME_MS);
+    gemini.sendRealtimeInput({ text: "Você está recebendo uma ligação de teste. Cumprimente como assistente virtual do Grupo Top e pergunte como pode ajudar. Se perguntarem quem ligou, diga que você recebeu a chamada." });
   });
   astra.on("message", (data, isBinary) => {
     if (isBinary) {
@@ -117,17 +113,23 @@ function closeCall(id) {
   const s = active.get(id);
   if (!s || s.closed) return;
   s.closed = true; active.delete(id);
+  s.stopPlayout();
+  console.log("PCM playout stats:", JSON.stringify(s.playout.stats));
   try { s.astra.close(); } catch {}
   try { s.gemini.close(); } catch {}
   console.log("Sessão de voz finalizada:", id);
 }
 async function answerIncoming(event) {
   if (event.source && event.source !== "whatsapp") return;
-  if (active.has(event.id)) return;
+  if (event.video || active.size || pendingCall) return;
   const sid = await resolveSession();
-  console.log("Chamada recebida:", event.id, event.phone || event.peer || "número não informado");
+  if (event.sessionId !== sid || active.size || pendingCall) return;
+  pendingCall = true;
+  try {
+  console.log("Chamada recebida:", event.id);
   await api(`/api/sessions/${encodeURIComponent(sid)}/calls/${encodeURIComponent(event.id)}/accept`, { method: "POST", body: "{}" });
   await runCall(event.id);
+  } finally { pendingCall = false; }
 }
 async function startSSE() {
   const sid = await resolveSession();
