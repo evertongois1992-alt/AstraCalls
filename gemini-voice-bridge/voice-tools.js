@@ -104,14 +104,20 @@ export function getVoiceFunctionDeclarations() {
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
     {
-      name: "escalate_to_manager",
-      description: "Encaminha contestação, pagamento não localizado, divergência, pedido em investigação ou pedido de atendente para gerente/administrativo da unidade. Primeiro peça autorização à cliente para encaminhar. Só chame após SIM explícito.",
-      behavior: "BLOCKING",
+      name: "prepare_human_escalation",
+      description: "Prepara um encaminhamento interno para gerente/administrativo, sem enviar ainda. Use para contestação, pagamento não localizado, divergência, pedido em investigação ou pedido de atendente. Depois explique à cliente e pergunte se autoriza encaminhar.",
+      behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {
         order_ref: { type: "STRING", description: "Referência do pedido relacionado, se houver." },
         reason: { type: "STRING", description: "Motivo curto: pagamento não localizado, não reconhece compra, divergência, pedido em investigação, renegociação ou atendimento humano." },
         summary: { type: "STRING", description: "Resumo factual e curto do que a cliente relatou, sem inventar." }
       }, required: ["reason", "summary"] }
+    },
+    {
+      name: "confirm_human_escalation",
+      description: "Envia o encaminhamento interno preparado. Só chame depois de perguntar se a cliente autoriza e receber SIM explícito. O servidor valida a última fala.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {}, required: [] }
     }
   ];
 }
@@ -197,8 +203,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const paymentsSql = `
         SELECT pg.id::text AS pagamentoid, pg.pedidoid::text AS pedidoid,
                p.pedidocodigointerno AS pedido, COALESCE(pg.valorpago,0)::numeric AS valor,
-               pg.formapagamento::text AS forma, pg.tipo::text AS tipo,
-               pg.datacadastro::text AS data, pg.semana, pg.ano,
+               pg.formapagamento::text AS forma, pg.tipopagamento::text AS tipo,
+               pg.datacadastro::text AS data, pg.semanatrabalho AS semana, pg.anotrabalho AS ano,
                COALESCE(pg.origem::text,'') AS origem
         FROM pagamentopedido pg
         JOIN pedido p ON p.id = pg.pedidoid
@@ -229,11 +235,12 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         status: o.status, balance: Number(o.saldo || 0),
         week: o.semanacobranca, year: o.anocobranca, collection_date: o.datacobranca,
         investigation: isFlag(o.investigacao), responsibility: isFlag(o.responsabilidade),
+        needs_human_review: String(o.status || "").toUpperCase() === "FECHADO",
         responsibility_reason: o.motivoresponsabilidade || ""
       }));
       const investigationBalance = orders.filter(o => o.investigation).reduce((a,o)=>a+o.balance,0);
       const responsibilityBalance = orders.filter(o => !o.investigation && o.responsibility).reduce((a,o)=>a+o.balance,0);
-      const collectible = orders.filter(o => !o.investigation && !o.responsibility).reduce((a,o)=>a+o.balance,0);
+      const collectible = orders.filter(o => !o.investigation && !o.responsibility && !o.needs_human_review).reduce((a,o)=>a+o.balance,0);
       const summary = {
         customer_name: customer.name,
         total_collectible: Number(collectible.toFixed(2)),
@@ -256,11 +263,14 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (!order) return { ok: false, message: "Pedido não encontrado na conta consultada." };
       const id = order.id;
       const sql = `
-        SELECT pp.produtoid::text AS produtoid, COALESCE(pr.nome,'') AS produto,
-               pp.quantidade, COALESCE(pp.valorunitario,0)::numeric AS valorunitario,
-               COALESCE(pp.valortotal,0)::numeric AS valortotal
+        SELECT pr.id::text AS produtoid, COALESCE(pr.titulo,'') AS produto,
+               pr.referencia, pp.quantidadeentregue, pp.quantidadevendida,
+               COALESCE(pp.valorunitario,0)::numeric AS valorunitario,
+               COALESCE(pp.valorentregue,0)::numeric AS valorentregue,
+               COALESCE(pp.valorvendido,0)::numeric AS valorvendido
         FROM produtopedido pp
-        LEFT JOIN produto pr ON pr.id = pp.produtoid
+        JOIN sku sk ON sk.id = pp.skuid
+        JOIN produto pr ON pr.id = sk.produtoid
         WHERE pp.pedidoid = ${sqlQ(id)}
         LIMIT 100
       `;
@@ -272,7 +282,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (process.env.PROMISES_ENABLED !== "true") return { ok: false, disabled: true, message: "O registro de promessas ainda está desativado neste piloto. Encaminhe para um atendente." };
       const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
       if (!order) return { ok: false, message: "Pedido não encontrado. Não registre promessa." };
-      if (order.investigation || order.responsibility) return { ok: false, message: "Este pedido está em investigação ou responsabilidade. Não registre promessa; encaminhe para gerente." };
+      if (order.investigation || order.responsibility || order.needs_human_review) return { ok: false, message: "Este pedido está em investigação, responsabilidade ou fechado com saldo. Não registre promessa; encaminhe para gerente." };
       const amount = Number(args.amount);
       if (!Number.isFinite(amount) || amount <= 0 || amount > order.balance + 0.01) return { ok: false, message: "O valor precisa ser positivo e não pode ultrapassar o saldo atual do pedido." };
       const due = String(args.due_date || "");
@@ -306,16 +316,16 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (callState.lastUserUtteranceAt < pending.createdAt || !affirmative(callState.lastUserUtterance)) {
         return { ok: false, message: "Não detectei um SIM explícito depois da pergunta de confirmação. Não executei nada. Pergunte novamente e aguarde a resposta." };
       }
-      const result = await callMcpTool("sistema_api_alterar", {
+      const altered = await callMcpTool("sistema_api_alterar", {
         metodo: "POST", caminho: "/desk/promessa/criar", corpo: pending.body, confirmacao: pending.code
       });
-      const r = unwrapApi(result);
-      if (r?.executado !== true) return { ok: false, executed: r?.executado ?? false, result: r, message: "O sistema não confirmou a criação. Não diga que a promessa foi registrada." };
+      if (altered?.executado !== true) return { ok: false, executed: altered?.executado ?? false, result: altered, message: "O sistema não confirmou a criação. Não diga que a promessa foi registrada." };
+      const r = unwrapApi(altered.resposta || altered.result || altered);
+      const pix = r?.result || r?.resposta?.result || r;
       callState.pendingPromise = null;
       let messageSent = false;
       let delivery = pending.unitAutoWhatsApp ? "sistema_whatsapp" : "pending";
-      const pix = r?.resposta?.pix || r?.pix || r?.resposta || r;
-      const checkout = pix?.linkcheckout || pix?.checkoutUrl || pix?.url || pending.body.linkcheckout;
+      const checkout = pix?.linkcheckout || pix?.checkoutUrl || pix?.url || "";
       const copy = pix?.copiaecola || pix?.copyPaste || "";
       if (!pending.unitAutoWhatsApp && (checkout || copy) && callState.meta?.phone && services.sendWhatsAppText) {
         const text = [
@@ -340,15 +350,14 @@ export async function executeVoiceFunction(name, args, callState, services = {})
           : (messageSent ? "Promessa registrada e instruções Pix enviadas pelo WhatsApp conectado." : "Promessa registrada, mas a entrega do Pix por WhatsApp não foi confirmada. Encaminhe para um atendente enviar as instruções.")
       };
     }
-    case "escalate_to_manager": {
+    case "prepare_human_escalation": {
       const customer = callState.verifiedCustomer;
       if (!customer) return { ok: false, message: "Confirme a identidade antes de encaminhar dados do cadastro." };
       const order = args.order_ref ? callState.accountSummary?.orders.find(o => o.ref === args.order_ref) : null;
       const unitId = order?.unit_id || customer.units?.[0]?.id;
       if (!unitId) return { ok: false, message: "Não consegui identificar a unidade responsável. Encaminhe manualmente." };
       const managerResult = await callMcpTool("sistema_api_consultar", {
-        caminho: "/desk/gerencia/listar", metodo: "POST",
-        corpo: { clienteid: customer.id, unidadeid: unitId }
+        caminho: "/desk/gerencia/listar", metodo: "POST", corpo: { clienteid: customer.id, unidadeid: unitId }
       });
       const managers = asArray(unwrapApi(managerResult)?.result);
       const ids = managers.map(x => x.id).filter(id => UUID_RE.test(String(id || "")));
@@ -360,27 +369,30 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         "Motivo: " + String(args.reason || "").slice(0, 150),
         "Relato da cliente: " + String(args.summary || "").slice(0, 650),
         "Solicitação: revisar e retornar à cliente. Não considerar a cobrança resolvida até conferência."
-      ].join("\n");
+      ].join("
+");
       const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
       const preview = await callMcpTool("sistema_api_previa", {
         metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body,
-        entendimento: "A cliente autorizou encaminhar o relato para gerente/administrativo da unidade revisar e retornar.",
+        entendimento: "Preparar encaminhamento interno para gerente revisar o relato da cliente; ainda não enviar.",
         confianca: 95, duvidas: []
       });
       const p = unwrapApi(preview);
       if (!p?.ok || !p?.codigo_de_confirmacao) return { ok: false, preview: p, message: "Não foi possível preparar o encaminhamento." };
       callState.pendingEscalation = { body, code: p.codigo_de_confirmacao, createdAt: Date.now() };
-      if (callState.lastUserUtteranceAt < callState.pendingEscalation.createdAt || !affirmative(callState.lastUserUtterance)) {
-        return { ok: false, needs_customer_confirmation: true, message: "Peça à cliente autorização explícita para encaminhar ao gerente. Nenhum alerta foi enviado." };
-      }
-      const sent = await callMcpTool("sistema_api_alterar", {
-        metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body, confirmacao: p.codigo_de_confirmacao
+      return { ok: true, prepared_only: true, manager_count: ids.length, reason: args.reason, message: "Encaminhamento preparado, mas ainda não enviado. Pergunte à cliente se autoriza encaminhar ao gerente." };
+    }
+    case "confirm_human_escalation": {
+      const pending = callState.pendingEscalation;
+      if (!pending || Date.now() - pending.createdAt > 5 * 60 * 1000) return { ok: false, message: "Não há encaminhamento válido. Prepare novamente." };
+      if (callState.lastUserUtteranceAt < pending.createdAt || !affirmative(callState.lastUserUtterance)) return { ok: false, message: "Não detectei SIM explícito após a pergunta de autorização. Nenhum encaminhamento foi enviado." };
+      const altered = await callMcpTool("sistema_api_alterar", {
+        metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: pending.body, confirmacao: pending.code
       });
-      const s = unwrapApi(sent);
       callState.pendingEscalation = null;
-      return s?.executado === true
+      return altered?.executado === true
         ? { ok: true, forwarded: true, message: "Encaminhamento interno confirmado pelo sistema." }
-        : { ok: false, forwarded: false, result: s, message: "O sistema não confirmou o encaminhamento." };
+        : { ok: false, forwarded: false, result: altered, message: "O sistema não confirmou o encaminhamento." };
     }
     default:
       return { ok: false, message: "Ferramenta não reconhecida." };
