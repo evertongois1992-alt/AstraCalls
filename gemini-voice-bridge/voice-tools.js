@@ -1,0 +1,388 @@
+import { randomUUID } from "node:crypto";
+import { callMcpTool, getMcpUnits, mcpConnected } from "./mcp-client.js";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const digits = (v) => String(v || "").replace(/\D/g, "");
+const norm = (v) => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+const sqlQ = (v) => "'" + String(v).replace(/'/g, "''") + "'";
+const isFlag = (v) => ["S","SIM","TRUE","1","YES"].includes(String(v ?? "").trim().toUpperCase());
+
+function textFrom(value) {
+  if (typeof value === "string") {
+    try { return JSON.parse(value); } catch { return value; }
+  }
+  return value;
+}
+function rowsFrom(value) {
+  const v = textFrom(value);
+  if (Array.isArray(v)) return v;
+  if (Array.isArray(v?.linhas)) return v.linhas;
+  if (Array.isArray(v?.rows)) return v.rows;
+  if (Array.isArray(v?.result)) return v.result;
+  if (Array.isArray(v?.data)) return v.data;
+  return [];
+}
+async function sqlRows(sql, limite = 100) {
+  const r = await callMcpTool("consultar_sql", { sql, limite });
+  return rowsFrom(r);
+}
+function unwrapApi(value) {
+  const v = textFrom(value);
+  if (v?.resposta) return textFrom(v.resposta);
+  if (v?.result && !Array.isArray(v.result)) return textFrom(v.result);
+  return v;
+}
+function affirmative(text) {
+  const t = norm(text);
+  if (!t || /\b(nao|não|negativo|deixa|espera|aguarda|cancela|melhor nao)\b/.test(t)) return false;
+  return /^(sim|pode|pode sim|confirmo|isso mesmo|correto|esta certo|esta correto|combinado|ta bom|tudo bem)(\b|$)/.test(t)
+    || /\b(pode registrar|pode gerar o pix|pode fazer|confirmo a promessa|pode encaminhar|pode enviar)\b/.test(t);
+}
+function parseDate(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ""))) return null;
+  const d = new Date(String(s) + "T12:00:00-03:00");
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function todayLocal() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+function getUnitsArray(units) {
+  return (units?.unidades || []).map(u => ({ id: u.id || u.unidadeid, name: u.nome || u.nomefantasia || "", segmento: u.segmento || [] }))
+    .filter(u => UUID_RE.test(String(u.id || "")));
+}
+function formatMoney(n) {
+  return Number(n || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+function asArray(v) { return Array.isArray(v) ? v : []; }
+
+export function getVoiceFunctionDeclarations() {
+  return [
+    {
+      name: "find_customer_for_this_call",
+      description: "Localiza possíveis cadastros pelo telefone desta chamada. Use no início, antes de falar sobre qualquer dívida. Retorna somente nomes e referências temporárias; não revela saldo.",
+      behavior: "NON_BLOCKING",
+      parameters: { type: "OBJECT", properties: {}, required: [] }
+    },
+    {
+      name: "verify_customer_identity",
+      description: "Confirma a identidade comparando nome completo e os três últimos dígitos do CPF com o cadastro encontrado pelo telefone. Só depois de sucesso você pode consultar ou revelar valores.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {
+        candidate_ref: { type: "STRING", description: "Referência retornada por find_customer_for_this_call." },
+        full_name: { type: "STRING", description: "Nome completo informado pela pessoa." },
+        cpf_last3: { type: "STRING", description: "Somente os três últimos dígitos do CPF, informados pela pessoa." }
+      }, required: ["candidate_ref", "full_name", "cpf_last3"] }
+    },
+    {
+      name: "get_customer_account",
+      description: "Depois da identidade confirmada, consulta em tempo real pedidos, saldos, pagamentos recentes, promessas e sinalizações. O saldo correto é a soma dos saldos positivos dos pedidos, separado por unidade e por pedidos em investigação/responsabilidade.",
+      behavior: "NON_BLOCKING",
+      parameters: { type: "OBJECT", properties: {}, required: [] }
+    },
+    {
+      name: "get_order_detail",
+      description: "Consulta os detalhes de um pedido já listado na conta confirmada.",
+      behavior: "NON_BLOCKING",
+      parameters: { type: "OBJECT", properties: {
+        order_ref: { type: "STRING", description: "Referência temporária do pedido, por exemplo P1." }
+      }, required: ["order_ref"] }
+    },
+    {
+      name: "prepare_payment_promise",
+      description: "Prepara, mas NÃO registra, uma promessa para um pedido aberto. Só use depois que a cliente disser quanto e para qual data quer pagar. O sistema pode gerar uma cobrança Pix real. Depois de apresentar valor, data e geração do Pix, pergunte se ela autoriza; só então use confirm_payment_promise.",
+      behavior: "NON_BLOCKING",
+      parameters: { type: "OBJECT", properties: {
+        order_ref: { type: "STRING", description: "Referência temporária do pedido." },
+        amount: { type: "NUMBER", description: "Valor exato que a cliente concordou em pagar." },
+        due_date: { type: "STRING", description: "Data prometida no formato YYYY-MM-DD." }
+      }, required: ["order_ref", "amount", "due_date"] }
+    },
+    {
+      name: "confirm_payment_promise",
+      description: "Executa a promessa e gera o Pix. Só chame DEPOIS de perguntar claramente à cliente se autoriza registrar o valor e a data e gerar o Pix, e receber um SIM explícito. O servidor também valida a última fala da cliente.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {}, required: [] }
+    },
+    {
+      name: "escalate_to_manager",
+      description: "Encaminha contestação, pagamento não localizado, divergência, pedido em investigação ou pedido de atendente para gerente/administrativo da unidade. Primeiro peça autorização à cliente para encaminhar. Só chame após SIM explícito.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {
+        order_ref: { type: "STRING", description: "Referência do pedido relacionado, se houver." },
+        reason: { type: "STRING", description: "Motivo curto: pagamento não localizado, não reconhece compra, divergência, pedido em investigação, renegociação ou atendimento humano." },
+        summary: { type: "STRING", description: "Resumo factual e curto do que a cliente relatou, sem inventar." }
+      }, required: ["reason", "summary"] }
+    }
+  ];
+}
+
+export async function executeVoiceFunction(name, args, callState, services = {}) {
+  if (!(await mcpConnected())) return { ok: false, code: "MCP_NOT_CONNECTED", message: "O acesso ao sistema ainda não foi autorizado. Não consulte nem revele valores; ofereça encaminhamento humano." };
+  switch (name) {
+    case "find_customer_for_this_call": {
+      const phone = digits(callState.meta?.phone);
+      if (phone.length < 10) return { ok: false, code: "NO_CALLER_NUMBER", message: "Não consegui identificar o número de origem. Peça nome e encaminhe para atendimento humano; não procure por aproximação." };
+      const units = getUnitsArray(await getMcpUnits());
+      const unitIds = [...new Set(units.map(u => u.id))];
+      if (!unitIds.length) return { ok: false, code: "NO_UNIT_SCOPE", message: "Nenhuma unidade autorizada para consulta." };
+      const last = phone.slice(-11);
+      const sql = `
+        SELECT DISTINCT c.id::text AS clienteid, c.nomecompleto AS nome, c.cpf AS cpf,
+               p.unidadeid::text AS unidadeid, COALESCE(u.nomefantasia,'') AS unidade
+        FROM contatocliente cc
+        JOIN cliente c ON c.id = cc.clienteid
+        JOIN pedido p ON p.clienteid = c.id
+        LEFT JOIN unidade u ON u.id = p.unidadeid
+        WHERE regexp_replace(COALESCE(cc.contato,''), '[^0-9]', '', 'g') LIKE '%${last}'
+          AND p.unidadeid IN (${unitIds.map(sqlQ).join(",")})
+        ORDER BY c.nomecompleto
+        LIMIT 50
+      `;
+      const rows = await sqlRows(sql, 50);
+      const grouped = new Map();
+      for (const row of rows) {
+        const id = String(row.clienteid || "");
+        if (!UUID_RE.test(id)) continue;
+        if (!grouped.has(id)) grouped.set(id, { id, name: row.nome || "", cpf: digits(row.cpf), units: [] });
+        const entry = grouped.get(id);
+        if (row.unidadeid && !entry.units.some(u => u.id === row.unidadeid)) entry.units.push({ id: row.unidadeid, name: row.unidade || "" });
+      }
+      callState.candidates = [...grouped.values()].map((x, i) => ({ ...x, ref: "C" + (i + 1) }));
+      callState.verifiedCustomer = null;
+      callState.accountSummary = null;
+      if (!callState.candidates.length) return { ok: true, found: false, matches: [], message: "Nenhum cadastro correspondente ao telefone nas unidades autorizadas. Não tente adivinhar. Encaminhe para humano." };
+      return { ok: true, found: true, matches: callState.candidates.map(c => ({ candidate_ref: c.ref, name: c.name, units: c.units.map(u => u.name) })) };
+    }
+    case "verify_customer_identity": {
+      const c = (callState.candidates || []).find(x => x.ref === String(args.candidate_ref || ""));
+      if (!c) return { ok: false, verified: false, message: "Referência de cliente inválida. Repita a identificação ou encaminhe para humano." };
+      const nameOk = norm(c.name) === norm(args.full_name);
+      const last3 = digits(args.cpf_last3).slice(-3);
+      const cpfOk = c.cpf.length >= 3 && last3.length === 3 && c.cpf.slice(-3) === last3;
+      if (!nameOk || !cpfOk) {
+        callState.identityFailures = (callState.identityFailures || 0) + 1;
+        return { ok: true, verified: false, attempts: callState.identityFailures, message: "Identidade não confirmada. Não informe dívida, saldo, pedidos ou promessas. Se falhar novamente, encaminhe para humano." };
+      }
+      callState.verifiedCustomer = { id: c.id, name: c.name, units: c.units };
+      callState.identityFailures = 0;
+      return { ok: true, verified: true, customer_name: c.name, units: c.units.map(u => u.name), message: "Identidade confirmada. Agora pode consultar os dados da conta." };
+    }
+    case "get_customer_account": {
+      const customer = callState.verifiedCustomer;
+      if (!customer) return { ok: false, code: "IDENTITY_REQUIRED", message: "Confirme a identidade antes de consultar valores." };
+      const units = getUnitsArray(await getMcpUnits());
+      const unitIds = [...new Set(units.map(u => u.id))];
+      const inUnits = unitIds.map(sqlQ).join(",");
+      const customerId = customer.id;
+      const ordersSql = `
+        SELECT p.id::text AS pedidoid, p.pedidocodigointerno AS pedido,
+               p.unidadeid::text AS unidadeid, COALESCE(u.nomefantasia,'') AS unidade,
+               p.pracaid::text AS pracaid, COALESCE(pr.nome,'') AS praca,
+               p.status::text AS status, COALESCE(p.saldo,0)::numeric AS saldo,
+               COALESCE(p.valorentregue,0)::numeric AS valorentregue,
+               COALESCE(p.valorvendido,0)::numeric AS valorvendido,
+               p.semanacobranca, p.anocobranca, p.datacobranca::text AS datacobranca,
+               COALESCE(p.pedidoinvestigacao::text,'N') AS investigacao,
+               COALESCE(p.pedidoresponsabilidade::text,'N') AS responsabilidade,
+               COALESCE(p.motivoresponsabilidade,'') AS motivoresponsabilidade
+        FROM pedido p
+        LEFT JOIN unidade u ON u.id = p.unidadeid
+        LEFT JOIN praca pr ON pr.id = p.pracaid
+        WHERE p.clienteid = ${sqlQ(customerId)}
+          AND p.unidadeid IN (${inUnits})
+          AND COALESCE(p.saldo,0) > 0
+        ORDER BY p.datacobranca DESC NULLS LAST
+        LIMIT 100
+      `;
+      const paymentsSql = `
+        SELECT pg.id::text AS pagamentoid, pg.pedidoid::text AS pedidoid,
+               p.pedidocodigointerno AS pedido, COALESCE(pg.valorpago,0)::numeric AS valor,
+               pg.formapagamento::text AS forma, pg.tipo::text AS tipo,
+               pg.datacadastro::text AS data, pg.semana, pg.ano,
+               COALESCE(pg.origem::text,'') AS origem
+        FROM pagamentopedido pg
+        JOIN pedido p ON p.id = pg.pedidoid
+        WHERE p.clienteid = ${sqlQ(customerId)}
+          AND p.unidadeid IN (${inUnits})
+        ORDER BY pg.datacadastro DESC
+        LIMIT 30
+      `;
+      const [orderRows, paymentRows, unitRows] = await Promise.all([
+        sqlRows(ordersSql, 100), sqlRows(paymentsSql, 30),
+        sqlRows(`SELECT id::text AS unidadeid, nomefantasia AS unidade, COALESCE(enviodepromessawhatsapp::text,'N') AS enviodepromessawhatsapp FROM unidade WHERE id IN (${inUnits})`, 50)
+      ]);
+      const promiseRaw = await callMcpTool("sistema_api_consultar", {
+        caminho: "/desk/promessa/listar", metodo: "POST",
+        corpo: { page: 1, take: 200, unidadeids: unitIds, status: "TODAS", search: customer.name }
+      }).catch(() => null);
+      const promiseData = unwrapApi(promiseRaw);
+      const promiseRows = asArray(promiseData?.result || promiseData?.data || promiseData?.promessas)
+        .filter(p => String(p.clienteid || "") === customerId)
+        .map(p => ({
+          promise_id: p.promessaid, order_id: p.pedidoid, order_code: p.pedido,
+          amount: Number(p.valordodebito || 0), due_date: p.dataprometida,
+          status: p.statuspromessa, time_bucket: p.balde
+        }));
+      const orders = orderRows.map((o, i) => ({
+        ref: "P" + (i + 1), id: o.pedidoid, code: o.pedido || "Pedido sem código",
+        unit_id: o.unidadeid, unit: o.unidade, plaza: o.praca,
+        status: o.status, balance: Number(o.saldo || 0),
+        week: o.semanacobranca, year: o.anocobranca, collection_date: o.datacobranca,
+        investigation: isFlag(o.investigacao), responsibility: isFlag(o.responsabilidade),
+        responsibility_reason: o.motivoresponsabilidade || ""
+      }));
+      const investigationBalance = orders.filter(o => o.investigation).reduce((a,o)=>a+o.balance,0);
+      const responsibilityBalance = orders.filter(o => !o.investigation && o.responsibility).reduce((a,o)=>a+o.balance,0);
+      const collectible = orders.filter(o => !o.investigation && !o.responsibility).reduce((a,o)=>a+o.balance,0);
+      const summary = {
+        customer_name: customer.name,
+        total_collectible: Number(collectible.toFixed(2)),
+        total_in_investigation: Number(investigationBalance.toFixed(2)),
+        total_in_responsibility_review: Number(responsibilityBalance.toFixed(2)),
+        orders,
+        recent_payments: paymentRows.map(p => ({
+          order_code: p.pedido, amount: Number(p.valor || 0), form: p.forma,
+          type: p.tipo, date: p.data, week: p.semana, year: p.ano, origin: p.origem
+        })),
+        promises: promiseRows,
+        promise_delivery_by_unit: unitRows.map(u => ({ unit: u.unidade, automatic_whatsapp: isFlag(u.enviodepromessawhatsapp) }))
+      };
+      callState.accountSummary = summary;
+      return summary;
+    }
+    case "get_order_detail": {
+      if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
+      const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
+      if (!order) return { ok: false, message: "Pedido não encontrado na conta consultada." };
+      const id = order.id;
+      const sql = `
+        SELECT pp.produtoid::text AS produtoid, COALESCE(pr.nome,'') AS produto,
+               pp.quantidade, COALESCE(pp.valorunitario,0)::numeric AS valorunitario,
+               COALESCE(pp.valortotal,0)::numeric AS valortotal
+        FROM produtopedido pp
+        LEFT JOIN produto pr ON pr.id = pp.produtoid
+        WHERE pp.pedidoid = ${sqlQ(id)}
+        LIMIT 100
+      `;
+      const rows = await sqlRows(sql, 100);
+      return { order_code: order.code, unit: order.unit, plaza: order.plaza, balance: order.balance, items: rows };
+    }
+    case "prepare_payment_promise": {
+      if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
+      if (process.env.PROMISES_ENABLED !== "true") return { ok: false, disabled: true, message: "O registro de promessas ainda está desativado neste piloto. Encaminhe para um atendente." };
+      const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
+      if (!order) return { ok: false, message: "Pedido não encontrado. Não registre promessa." };
+      if (order.investigation || order.responsibility) return { ok: false, message: "Este pedido está em investigação ou responsabilidade. Não registre promessa; encaminhe para gerente." };
+      const amount = Number(args.amount);
+      if (!Number.isFinite(amount) || amount <= 0 || amount > order.balance + 0.01) return { ok: false, message: "O valor precisa ser positivo e não pode ultrapassar o saldo atual do pedido." };
+      const due = String(args.due_date || "");
+      if (!parseDate(due) || due < todayLocal()) return { ok: false, message: "Data inválida ou no passado. Confirme outra data com a cliente." };
+      const sameOrder = callState.accountSummary.promises.filter(p => p.order_id === order.id && p.status !== "CANCELADA");
+      if (sameOrder.some(p => p.status === "PENDENTE")) return { ok: false, message: "Já existe promessa pendente para este pedido. Confira a data e o valor com a cliente; não crie outra." };
+      if (sameOrder.length >= 2) return { ok: false, message: "O limite de duas promessas não canceladas deste pedido já foi atingido. Encaminhe para gerente." };
+      const unitSetting = callState.accountSummary.promise_delivery_by_unit.find(u => u.unit === order.unit);
+      const body = {
+        clienteid: callState.verifiedCustomer.id, pedidoid: order.id, unidadeid: order.unit_id,
+        valor: Number(amount.toFixed(2)), dataprometida: due, gerarpix: true,
+        observacao: "Promessa registrada em ligação de voz com assistente virtual do Grupo Top; cliente confirmou valor e data."
+      };
+      const preview = await callMcpTool("sistema_api_previa", {
+        metodo: "POST", caminho: "/desk/promessa/criar", corpo: body,
+        entendimento: "A cliente confirmou que pretende pagar o valor e a data informados. A assistente está preparando a prévia; ainda não executou a promessa.",
+        confianca: 95, duvidas: []
+      });
+      const p = unwrapApi(preview);
+      if (!p?.ok || !p?.codigo_de_confirmacao) return { ok: false, preview: p, message: "O sistema não aprovou a prévia. Não prometa que foi registrado." };
+      callState.pendingPromise = { body, code: p.codigo_de_confirmacao, orderRef: order.ref, amount, due, unit: order.unit, unitAutoWhatsApp: !!unitSetting?.automatic_whatsapp, createdAt: Date.now() };
+      return {
+        ok: true, prepared_only: true, order_code: order.code, amount: formatMoney(amount), due_date: due,
+        pix_will_be_generated: true, automatic_whatsapp_confirmation: !!unitSetting?.automatic_whatsapp,
+        message_to_customer: "A promessa ainda NÃO foi registrada. Leia o valor e a data e pergunte: 'Posso registrar essa promessa e gerar o Pix para você?'"
+      };
+    }
+    case "confirm_payment_promise": {
+      const pending = callState.pendingPromise;
+      if (!pending || Date.now() - pending.createdAt > 5 * 60 * 1000) return { ok: false, message: "Não há prévia válida. Prepare novamente e peça confirmação." };
+      if (callState.lastUserUtteranceAt < pending.createdAt || !affirmative(callState.lastUserUtterance)) {
+        return { ok: false, message: "Não detectei um SIM explícito depois da pergunta de confirmação. Não executei nada. Pergunte novamente e aguarde a resposta." };
+      }
+      const result = await callMcpTool("sistema_api_alterar", {
+        metodo: "POST", caminho: "/desk/promessa/criar", corpo: pending.body, confirmacao: pending.code
+      });
+      const r = unwrapApi(result);
+      if (r?.executado !== true) return { ok: false, executed: r?.executado ?? false, result: r, message: "O sistema não confirmou a criação. Não diga que a promessa foi registrada." };
+      callState.pendingPromise = null;
+      let messageSent = false;
+      let delivery = pending.unitAutoWhatsApp ? "sistema_whatsapp" : "pending";
+      const pix = r?.resposta?.pix || r?.pix || r?.resposta || r;
+      const checkout = pix?.linkcheckout || pix?.checkoutUrl || pix?.url || pending.body.linkcheckout;
+      const copy = pix?.copiaecola || pix?.copyPaste || "";
+      if (!pending.unitAutoWhatsApp && (checkout || copy) && callState.meta?.phone && services.sendWhatsAppText) {
+        const text = [
+          "Grupo Top: conforme nossa ligação, sua promessa foi registrada.",
+          "Pedido: " + (callState.accountSummary?.orders.find(o => o.ref === pending.orderRef)?.code || ""),
+          "Valor: " + formatMoney(pending.amount),
+          "Data combinada: " + pending.due,
+          checkout ? "Link para pagamento Pix: " + checkout : "",
+          !checkout && copy ? "Pix copia e cola: " + copy : ""
+        ].filter(Boolean).join("\n");
+        try {
+          await services.sendWhatsAppText(callState.meta.phone, text);
+          messageSent = true; delivery = "astracalls_whatsapp";
+        } catch (e) { delivery = "send_failed"; }
+      }
+      return {
+        ok: true, executed: true, order_code: callState.accountSummary?.orders.find(o => o.ref === pending.orderRef)?.code,
+        amount: formatMoney(pending.amount), due_date: pending.due, pix_generated: true,
+        whatsapp_confirmation: pending.unitAutoWhatsApp ? "delegated_to_unit_configuration" : (messageSent ? "sent_by_astracalls" : delivery),
+        message: pending.unitAutoWhatsApp
+          ? "Promessa registrada. A confirmação segue a configuração de WhatsApp da unidade; não afirme que a mensagem chegou."
+          : (messageSent ? "Promessa registrada e instruções Pix enviadas pelo WhatsApp conectado." : "Promessa registrada, mas a entrega do Pix por WhatsApp não foi confirmada. Encaminhe para um atendente enviar as instruções.")
+      };
+    }
+    case "escalate_to_manager": {
+      const customer = callState.verifiedCustomer;
+      if (!customer) return { ok: false, message: "Confirme a identidade antes de encaminhar dados do cadastro." };
+      const order = args.order_ref ? callState.accountSummary?.orders.find(o => o.ref === args.order_ref) : null;
+      const unitId = order?.unit_id || customer.units?.[0]?.id;
+      if (!unitId) return { ok: false, message: "Não consegui identificar a unidade responsável. Encaminhe manualmente." };
+      const managerResult = await callMcpTool("sistema_api_consultar", {
+        caminho: "/desk/gerencia/listar", metodo: "POST",
+        corpo: { clienteid: customer.id, unidadeid: unitId }
+      });
+      const managers = asArray(unwrapApi(managerResult)?.result);
+      const ids = managers.map(x => x.id).filter(id => UUID_RE.test(String(id || "")));
+      if (!ids.length) return { ok: false, message: "Não encontrei gerente autorizado para esta cliente/unidade. Encaminhe manualmente." };
+      const message = [
+        "ATENDIMENTO POR VOZ - Grupo Top",
+        "Cliente: " + customer.name,
+        order ? "Pedido: " + order.code + " | Unidade: " + order.unit + " | Praça: " + order.plaza : "Unidade: " + (customer.units?.find(u => u.id === unitId)?.name || ""),
+        "Motivo: " + String(args.reason || "").slice(0, 150),
+        "Relato da cliente: " + String(args.summary || "").slice(0, 650),
+        "Solicitação: revisar e retornar à cliente. Não considerar a cobrança resolvida até conferência."
+      ].join("\n");
+      const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
+      const preview = await callMcpTool("sistema_api_previa", {
+        metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body,
+        entendimento: "A cliente autorizou encaminhar o relato para gerente/administrativo da unidade revisar e retornar.",
+        confianca: 95, duvidas: []
+      });
+      const p = unwrapApi(preview);
+      if (!p?.ok || !p?.codigo_de_confirmacao) return { ok: false, preview: p, message: "Não foi possível preparar o encaminhamento." };
+      callState.pendingEscalation = { body, code: p.codigo_de_confirmacao, createdAt: Date.now() };
+      if (callState.lastUserUtteranceAt < callState.pendingEscalation.createdAt || !affirmative(callState.lastUserUtterance)) {
+        return { ok: false, needs_customer_confirmation: true, message: "Peça à cliente autorização explícita para encaminhar ao gerente. Nenhum alerta foi enviado." };
+      }
+      const sent = await callMcpTool("sistema_api_alterar", {
+        metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body, confirmacao: p.codigo_de_confirmacao
+      });
+      const s = unwrapApi(sent);
+      callState.pendingEscalation = null;
+      return s?.executado === true
+        ? { ok: true, forwarded: true, message: "Encaminhamento interno confirmado pelo sistema." }
+        : { ok: false, forwarded: false, result: s, message: "O sistema não confirmou o encaminhamento." };
+    }
+    default:
+      return { ok: false, message: "Ferramenta não reconhecida." };
+  }
+}
