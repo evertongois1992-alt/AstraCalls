@@ -369,8 +369,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         "Motivo: " + String(args.reason || "").slice(0, 150),
         "Relato da cliente: " + String(args.summary || "").slice(0, 650),
         "Solicitação: revisar e retornar à cliente. Não considerar a cobrança resolvida até conferência."
-      ].join("
-");
+      ].join("\\n");
       const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
       const preview = await callMcpTool("sistema_api_previa", {
         metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body,
