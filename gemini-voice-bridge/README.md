@@ -25,7 +25,16 @@ Este piloto só conversa; não consulta dívida nem grava acordos. As ferramenta
 1. Abra /dial?code=... e informe o WhatsApp do cliente.
 2. "Buscar cliente" procura o telefone no cadastro (só nas unidades do usuário que autorizou o MCP) e mostra nome, unidade e saldo a cobrar.
 3. Escolha o cliente e toque em "Ligar". O serviço não liga se o telefone não estiver no cadastro, se o cliente não tiver saldo a cobrar, se o saldo estiver só em investigação/responsabilidade, ou fora do horário (OUTBOUND_HOURS, padrão 8-20; OUTBOUND_DAYS, padrão seg a sáb, horário de MS).
-4. A assistente abre assim: "Boa tarde! Aqui é a assistente virtual do Grupo Top. Eu falo com Maria?". Se for a cliente, diz o motivo (acerto de pedido em aberto, sem valores), pede os três últimos números do CPF e só então fala de valores.
-5. Se quem atendeu não for a cliente, ela não diz o motivo; pede um horário e encerra. Ao fim, a assistente desliga sozinha (end_call) e grava no log uma linha "Resultado da ligação" (sem CPF e sem valores).
+4. A assistente abre com "Olá, tudo bem? Estou falando com Maria?". Se a pessoa confirmar, o código confere a fala transcrita e libera o assunto sem pedir CPF. Se o telefone aparece em mais de um cadastro, o código exige os 3 últimos números do CPF antes de qualquer valor.
+5. Se quem atendeu não for a cliente, ela só diz que o número consta como contato no cadastro, pede um horário e encerra. Ao fim, a assistente desliga sozinha (end_call) e grava no log uma linha "Resultado da ligação" (sem CPF e sem valores).
 
-O roteiro fica em call-script.js (testado em call-script.test.js) e as regras de negócio em cobranca-context.md.
+## Onde fica cada coisa
+- agente-prompt.md: personalidade, jeito de falar, adaptação à cliente, negociação (o Gemini decide COMO conversar).
+- cobranca-context.md: regras de negócio da cobrança.
+- call-script.js: abertura e instruções por direção da ligação.
+- rules.js: regras rígidas no código (O QUE pode ser feito): identidade antes de valores, teto e prazo da promessa, sem desconto/parcelamento, sim explícito, vigia do que a IA falou.
+- Variáveis: PROMISES_ENABLED (promessa com Pix), PROMISE_MAX_DAYS (padrão 30), PROMISE_ALLOW_PARTIAL (padrão true), SYSTEM_INSTRUCTION (substitui agente-prompt.md se definido).
+
+## Testes
+node --test pcm-playout.test.js call-script.test.js rules.test.js
+node --experimental-test-module-mocks --test voice-tools.test.js

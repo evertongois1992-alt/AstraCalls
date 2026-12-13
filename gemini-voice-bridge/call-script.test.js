@@ -26,15 +26,15 @@ test("horário de ligação: seg a sáb, 8h às 20h por padrão", () => {
   assert.equal(withinCallingHours(domingo11h, { OUTBOUND_DAYS: "Sun" }), true);
 });
 
-test("abertura da saída: apresenta, chama pelo nome e não pede CPF", () => {
+test("abertura da saída: 'Olá, tudo bem? Estou falando com Maria?' e nada de CPF", () => {
   const o = buildOpening({ meta: { direction: "outbound" }, target, date: sabado11h });
-  assert.match(o, /Bom dia! Aqui é a assistente virtual do Grupo Top\. Eu falo com Maria\?/);
-  assert.doesNotMatch(o.split("Depois")[0], /CPF/);
+  assert.match(o, /Olá, tudo bem\? Estou falando com Maria\?/);
+  assert.doesNotMatch(o.split("Depois")[0], /CPF|valor|pedido/);
 });
 
 test("abertura da entrada: pergunta como ajudar", () => {
   const o = buildOpening({ meta: { direction: "inbound" }, date: sabado19h });
-  assert.match(o, /Você ligou para o Grupo Top/);
+  assert.match(o, /Grupo Top, aqui é a assistente virtual/);
 });
 
 test("o que a IA sabe antes da identidade: nome e motivo, sem valores", () => {
@@ -45,12 +45,18 @@ test("o que a IA sabe antes da identidade: nome e motivo, sem valores", () => {
   assert.doesNotMatch(b, /123|901/); // nada do CPF
 });
 
-test("instrução de saída traz o roteiro de saída e o cliente; entrada não", () => {
-  const out = buildSystemInstruction({ base: "B", context: "C", meta: { direction: "outbound" }, connected: true, target });
-  assert.match(out, /ROTEIRO — LIGAÇÃO DE SAÍDA/);
-  assert.match(out, /QUEM ATENDEU NÃO É O CLIENTE/);
+test("instrução de saída: sem CPF como padrão; telefone compartilhado pede confirmação segura", () => {
+  const out = buildSystemInstruction({ base: "PERSONA", context: "REGRAS", meta: { direction: "outbound" }, connected: true, target });
+  assert.match(out, /^PERSONA/);
+  assert.match(out, /LIGAÇÃO FEITA PELO GRUPO TOP/);
+  assert.match(out, /consta como contato no cadastro/);
   assert.match(out, /chame de Maria/);
-  const inb = buildSystemInstruction({ base: "B", context: "C", meta: { direction: "inbound" }, connected: true });
-  assert.match(inb, /ROTEIRO — LIGAÇÃO RECEBIDA/);
-  assert.doesNotMatch(inb, /SAÍDA \(você ligou/);
+  assert.match(out, /não peça CPF como padrão/);
+  assert.match(out, /O QUE O SISTEMA GARANTE/);
+  const shared = buildSystemInstruction({ base: "P", context: "R", meta: { direction: "outbound" }, connected: true, target: { ...target, sharedPhone: true } });
+  assert.match(shared, /mais de um cadastro/);
+  const inb = buildSystemInstruction({ base: "P", context: "R", meta: { direction: "inbound" }, connected: true });
+  assert.match(inb, /LIGAÇÃO RECEBIDA/);
+  assert.match(inb, /nome completo e os três últimos números do CPF/);
+  assert.doesNotMatch(inb, /CLIENTE DESTA LIGAÇÃO/);
 });

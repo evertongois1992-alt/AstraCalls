@@ -7,6 +7,7 @@ import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount } from "./voice-tools.js";
 import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
+import { appendUserTranscript, appendModelTranscript, checkModelSpeech } from "./rules.js";
 
 const {
   GEMINI_API_KEY,
@@ -18,13 +19,15 @@ const {
   PORT = "8080",
   AUTO_ANSWER = "true",
   VOICE_ADMIN_CODE = "",
-  SYSTEM_INSTRUCTION = "Você é a assistente virtual de atendimento e cobrança do Grupo Top. Fale em português brasileiro, com naturalidade, educação e objetividade. Seja transparente sobre ser uma IA."
+  SYSTEM_INSTRUCTION = ""
 } = process.env;
 
 if (!GEMINI_API_KEY || !ASTRACALLS_BASE_URL || !ASTRACALLS_API_KEY) {
   throw new Error("Configure GEMINI_API_KEY, ASTRACALLS_BASE_URL e ASTRACALLS_API_KEY.");
 }
 const COLLECTION_CONTEXT = await readFile(new URL("./cobranca-context.md", import.meta.url), "utf8");
+// Personalidade e jeito de conversar (agente-prompt.md). SYSTEM_INSTRUCTION no Coolify substitui, se existir.
+const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prompt.md", import.meta.url), "utf8");
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 const active = new Map();
 const pendingOutbound = new Map();
@@ -154,7 +157,7 @@ async function runCall(callId, meta = {}) {
     model: GEMINI_MODEL,
     config: {
       responseModalities: ["AUDIO"],
-      systemInstruction: buildSystemInstruction({ base: SYSTEM_INSTRUCTION, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target }),
+      systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target }),
       tools: [{ functionDeclarations: getVoiceFunctionDeclarations() }],
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } } },
       inputAudioTranscription: {},
@@ -164,8 +167,15 @@ async function runCall(callId, meta = {}) {
     callbacks: {
       onmessage: (message) => {
         if (message.serverContent?.inputTranscription?.text) {
-          callState.lastUserUtterance = message.serverContent.inputTranscription.text;
-          callState.lastUserUtteranceAt = Date.now();
+          appendUserTranscript(callState, message.serverContent.inputTranscription.text);
+        }
+        if (message.serverContent?.outputTranscription?.text) {
+          // Vigia do que a IA falou: desconto, parcelamento, ameaça ou "registrei" sem sucesso do sistema.
+          const said = appendModelTranscript(callState, message.serverContent.outputTranscription.text);
+          for (const v of checkModelSpeech(said, callState)) {
+            console.warn("Regra de fala acionada:", v.id, "chamada", callId);
+            try { gemini.sendRealtimeInput({ text: v.correction }); } catch {}
+          }
         }
         if (message.serverContent?.interrupted) playout.interrupt();
         const parts = message.serverContent?.modelTurn?.parts || [];
@@ -293,7 +303,7 @@ async function startOutboundCall(phone, candidateRef) {
   outboundLookups.delete(number);
   pendingOutbound.set(callId, {
     direction: "outbound", phone: number,
-    target: { id: target.id, ref: target.ref, name: target.name, cpf: target.cpf, units: target.units, openOrders: target.account.collectible_orders }
+    target: { id: target.id, ref: target.ref, name: target.name, cpf: target.cpf, units: target.units, openOrders: target.account.collectible_orders, sharedPhone: lookup.candidates.length > 1 }
   });
   return { ok: true, callId, status: "ringing", customer: displayName(target.name) };
 }

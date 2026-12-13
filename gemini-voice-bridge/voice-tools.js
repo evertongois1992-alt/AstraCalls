@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { callMcpTool, getMcpUnits, mcpConnected } from "./mcp-client.js";
 import { CALL_OUTCOMES } from "./call-script.js";
+import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise } from "./rules.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const digits = (v) => String(v || "").replace(/\D/g, "");
@@ -32,17 +33,6 @@ function unwrapApi(value) {
   if (v?.resposta) return textFrom(v.resposta);
   if (v?.result && !Array.isArray(v.result)) return textFrom(v.result);
   return v;
-}
-function affirmative(text) {
-  const t = norm(text);
-  if (!t || /\b(nao|não|negativo|deixa|espera|aguarda|cancela|melhor nao)\b/.test(t)) return false;
-  return /^(sim|pode|pode sim|confirmo|isso mesmo|correto|esta certo|esta correto|combinado|ta bom|tudo bem)(\b|$)/.test(t)
-    || /\b(pode registrar|pode gerar o pix|pode fazer|confirmo a promessa|pode encaminhar|pode enviar)\b/.test(t);
-}
-function parseDate(s) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ""))) return null;
-  const d = new Date(String(s) + "T12:00:00-03:00");
-  return Number.isNaN(d.getTime()) ? null : d;
 }
 function todayLocal() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
@@ -179,8 +169,20 @@ export function getVoiceFunctionDeclarations() {
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
     {
+      name: "confirm_called_person",
+      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). O sistema confere a resposta e diz se já pode falar do assunto ou se precisa de confirmação segura pelo CPF.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {}, required: [] }
+    },
+    {
+      name: "get_allowed_payment_options",
+      description: "Diz o que a empresa autoriza hoje para regularizar: promessa com Pix, valor parcial, prazo máximo. Desconto e parcelamento nunca são autorizados. Use antes de propor qualquer condição.",
+      behavior: "NON_BLOCKING",
+      parameters: { type: "OBJECT", properties: {}, required: [] }
+    },
+    {
       name: "verify_customer_identity",
-      description: "Confirma a identidade antes de qualquer valor. Ligação de SAÍDA: a pessoa já confirmou o nome; envie só cpf_last3. Ligação RECEBIDA: envie candidate_ref, full_name e cpf_last3. Só depois de sucesso você pode consultar ou revelar valores. Duas falhas bloqueiam a consulta nesta ligação.",
+      description: "Confirmação segura pelo CPF. Ligação RECEBIDA: envie candidate_ref, full_name e cpf_last3. Ligação FEITA pelo Grupo Top: só quando confirm_called_person pedir confirmação segura; envie só cpf_last3. Só depois de sucesso você pode consultar ou revelar valores. Duas falhas bloqueiam a consulta nesta ligação.",
       behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {
         candidate_ref: { type: "STRING", description: "Referência retornada por find_customer_for_this_call. Na ligação de saída pode ficar vazia." },
@@ -265,12 +267,31 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (!callState.candidates.length) return { ok: true, found: false, matches: [], message: "Nenhum cadastro correspondente ao telefone nas unidades autorizadas. Não tente adivinhar. Encaminhe para humano." };
       return { ok: true, found: true, matches: callState.candidates.map(c => ({ candidate_ref: c.ref, name: c.name, units: c.units.map(u => u.name) })) };
     }
+    case "confirm_called_person": {
+      const target = callState.target;
+      if (!target) return { ok: false, message: "Só vale para ligação feita pelo Grupo Top. Na ligação recebida use verify_customer_identity." };
+      if (callState.verifiedCustomer) return { ok: true, verified: true, message: "Identidade já confirmada." };
+      // O código confere a fala real da pessoa (transcrição), não a palavra do modelo.
+      if (!identityAffirmative(callState.lastUserUtterance)) {
+        return { ok: true, verified: false, message: "Não ouvi a pessoa confirmar que é a cliente. Pergunte de novo com naturalidade se está falando com ela. Se não for, siga o caminho de terceiro." };
+      }
+      callState.calledPersonConfirmed = true;
+      if (outboundConfirmationNeedsCpf(target)) {
+        return { ok: true, verified: false, needs_secure_check: true, message: "Este telefone aparece em mais de um cadastro. Apresente-se, diga o motivo de forma geral e, antes de qualquer valor, peça os três últimos números do CPF para confirmar (verify_customer_identity)." };
+      }
+      callState.verifiedCustomer = { id: target.id, name: target.name, units: target.units };
+      callState.verifiedHow = "confirmed_by_name";
+      return { ok: true, verified: true, message: "Pode seguir: apresente-se como assistente virtual do Grupo Top e diga o motivo. Para valores, consulte get_customer_account." };
+    }
+    case "get_allowed_payment_options": {
+      return { ok: true, ...allowedPaymentOptions(process.env), message: "Ofereça só o que está como permitido aqui." };
+    }
     case "verify_customer_identity": {
       if ((callState.identityFailures || 0) >= 2) return { ok: true, verified: false, locked: true, message: "Duas tentativas sem confirmar. Não tente de novo nesta ligação. Não revele nada; diga que a equipe da unidade vai entrar em contato e encerre." };
       const outbound = !!callState.target;
       const c = outbound ? callState.target : (callState.candidates || []).find(x => x.ref === String(args.candidate_ref || ""));
       if (!c) return { ok: false, verified: false, message: "Referência de cliente inválida. Repita a identificação ou encaminhe para humano." };
-      // Na saída a pessoa já confirmou o nome ao atender ("Eu falo com Maria?"); o CPF é a prova.
+      // Na saída a pessoa já confirmou o nome ao atender ("Estou falando com Maria?"); o CPF é a prova.
       const nameOk = outbound || norm(c.name) === norm(args.full_name);
       const last3 = digits(args.cpf_last3).slice(-3);
       const cpfOk = c.cpf.length >= 3 && last3.length === 3 && c.cpf.slice(-3) === last3;
@@ -281,6 +302,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
           : "Identidade não confirmada. Não informe dívida, saldo, pedidos ou promessas. Peça para a pessoa repetir os três últimos números do CPF com calma." };
       }
       callState.verifiedCustomer = { id: c.id, name: c.name, units: c.units };
+      callState.verifiedHow = "cpf";
       callState.identityFailures = 0;
       return { ok: true, verified: true, customer_name: c.name, units: c.units.map(u => u.name), message: "Identidade confirmada. Agora consulte get_customer_account e explique o que está em aberto." };
     }
@@ -315,15 +337,10 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
       if (process.env.PROMISES_ENABLED !== "true") return { ok: false, disabled: true, message: "O registro automático de promessa está desligado neste piloto. Não diga que registrou. Repita o valor e a data que a pessoa propôs e pergunte se pode passar ao gerente da unidade para registrar (prepare_human_escalation com reason \"promessa de pagamento\" e o valor e a data no resumo)." };
       const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
-      if (!order) return { ok: false, message: "Pedido não encontrado. Não registre promessa." };
-      if (order.investigation || order.responsibility || order.needs_human_review) return { ok: false, message: "Este pedido está em investigação, responsabilidade ou fechado com saldo. Não registre promessa; encaminhe para gerente." };
       const amount = Number(args.amount);
-      if (!Number.isFinite(amount) || amount <= 0 || amount > order.balance + 0.01) return { ok: false, message: "O valor precisa ser positivo e não pode ultrapassar o saldo atual do pedido." };
       const due = String(args.due_date || "");
-      if (!parseDate(due) || due < todayLocal()) return { ok: false, message: "Data inválida ou no passado. Confirme outra data com a cliente." };
-      const sameOrder = callState.accountSummary.promises.filter(p => p.order_id === order.id && p.status !== "CANCELADA");
-      if (sameOrder.some(p => p.status === "PENDENTE")) return { ok: false, message: "Já existe promessa pendente para este pedido. Confira a data e o valor com a cliente; não crie outra." };
-      if (sameOrder.length >= 2) return { ok: false, message: "O limite de duas promessas não canceladas deste pedido já foi atingido. Encaminhe para gerente." };
+      const check = validatePromise({ order, amount, dueDate: due, today: todayLocal(), existingPromises: callState.accountSummary.promises, options: allowedPaymentOptions(process.env) });
+      if (!check.ok) return { ok: false, code: check.code, message: check.message };
       const unitSetting = callState.accountSummary.promise_delivery_by_unit.find(u => u.unit === order.unit);
       const body = {
         clienteid: callState.verifiedCustomer.id, pedidoid: order.id, unidadeid: order.unit_id,
@@ -357,6 +374,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const r = unwrapApi(altered.resposta || altered.result || altered);
       const pix = r?.result || r?.resposta?.result || r;
       callState.pendingPromise = null;
+      callState.promiseExecuted = true;
       let messageSent = false;
       let delivery = pending.unitAutoWhatsApp ? "sistema_whatsapp" : "pending";
       const checkout = pix?.linkcheckout || pix?.checkoutUrl || pix?.url || "";
@@ -423,6 +441,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: pending.body, confirmacao: pending.code
       });
       callState.pendingEscalation = null;
+      if (altered?.executado === true) callState.escalationSent = true;
       return altered?.executado === true
         ? { ok: true, forwarded: true, message: "Encaminhamento interno confirmado pelo sistema." }
         : { ok: false, forwarded: false, result: altered, message: "O sistema não confirmou o encaminhamento." };

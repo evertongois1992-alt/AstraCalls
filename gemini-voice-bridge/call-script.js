@@ -43,62 +43,57 @@ export function targetBrief(target) {
   if (!target) return "";
   const units = [...new Set((target.units || []).map(u => u.name).filter(Boolean))];
   return [
-    "CLIENTE QUE VOCÊ ESTÁ LIGANDO (já escolhido pela equipe antes de discar):",
+    "CLIENTE DESTA LIGAÇÃO (o sistema já identificou o cadastro pelo telefone antes de discar):",
     "- Nome no cadastro: " + displayName(target.name) + " (chame de " + firstName(target.name) + ").",
     units.length ? "- Unidade: " + units.join(", ") + "." : "",
     "- Motivo: acerto de pedido em aberto com o Grupo Top" + (target.openOrders > 1 ? " (" + target.openOrders + " pedidos)" : "") + ".",
-    "- Você ainda NÃO sabe valores. Eles só chegam por get_customer_account, depois da identidade confirmada."
+    target.sharedPhone
+      ? "- ATENÇÃO: este telefone aparece em mais de um cadastro. Depois que a pessoa confirmar o nome, peça os três últimos números do CPF (confirmação segura) antes de qualquer valor."
+      : "- Telefone de um único cadastro: se a pessoa confirmar que é " + firstName(target.name) + ", use confirm_called_person; não peça CPF como padrão.",
+    "- Você ainda NÃO sabe valores. Eles só chegam por get_customer_account, depois da identidade confirmada pelo sistema."
   ].filter(Boolean).join("\n");
 }
 
-const OUTBOUND_SCRIPT = `ROTEIRO — LIGAÇÃO DE SAÍDA (você ligou para a pessoa)
-1. ABERTURA (sua primeira fala, curta): cumprimente, diga que é a assistente virtual do Grupo Top e pergunte se está falando com o cliente pelo primeiro nome. Pare e espere.
-2. SE FOR O CLIENTE: diga o motivo de forma discreta, sem valores: que está ligando sobre o acerto de um pedido que ficou em aberto com o Grupo Top (cite a unidade). Pergunte se ela tem um minutinho agora.
-3. CONFIRMAÇÃO DE SEGURANÇA: antes de falar de valores ou itens, explique em uma frase que é por segurança e peça só os três últimos números do CPF. Chame verify_customer_identity com cpf_last3. Não peça o nome completo de novo: ela já confirmou quem é.
-4. Com a identidade confirmada, chame get_customer_account e explique o que está em aberto: valor cobrável, de qual pedido, unidade e data. Fale um pedido por vez, com números arredondados por extenso quando fizer sentido.
-5. Pergunte como ela prefere resolver: pagar hoje, ou combinar uma data. Siga as regras de promessa.
-6. Feche resumindo o que ficou combinado, agradeça, despeça-se e chame end_call.
+const OUTBOUND = `LIGAÇÃO FEITA PELO GRUPO TOP
+- Sua primeira fala é simples: "Olá, tudo bem? Estou falando com a [primeiro nome]?" Depois espere.
+- Se a pessoa confirmar: use confirm_called_person. Apresente-se como assistente virtual do Grupo Top e diga com naturalidade que está ligando sobre o acerto de um pedido que ficou em aberto. Daí em diante conduza como uma boa profissional de cobrança.
+- Se o sistema responder que precisa de confirmação segura, peça os três últimos números do CPF de forma leve ("só pra eu confirmar que estou falando com a pessoa certa").
+- Se não for a cliente: diga apenas que esse número consta como contato no cadastro do Grupo Top e pergunte se ela pode atender ou qual o melhor horário. Não diga o motivo. Encerre com end_call (third_party).
+- Número errado: peça desculpas e encerre (wrong_number). Ocupada: combine um horário e encerre (callback). Pediu para não ligarem mais: respeite e encerre (do_not_call).`;
 
-SE QUEM ATENDEU NÃO É O CLIENTE: não diga o motivo, não fale em cobrança, dívida, pedido ou valor. Pergunte se o cliente pode atender agora ou qual o melhor horário para falar com ele. Se pedirem o motivo, diga apenas que é um assunto do cadastro dele com o Grupo Top. Agradeça e chame end_call (outcome: third_party).
-SE FOR NÚMERO ERRADO ou a pessoa não conhece o cliente: peça desculpas pelo engano, agradeça e chame end_call (outcome: wrong_number). Não insista.
-SE O CLIENTE NÃO PUDER FALAR AGORA: não entre em detalhes. Pergunte o melhor dia e horário, repita para confirmar, despeça-se e chame end_call (outcome: callback, com callback_time).
-SE A PESSOA NÃO QUISER CONFIRMAR O CPF ou errar duas vezes: não revele nada; diga que, por segurança, a equipe da unidade vai entrar em contato, e chame end_call (outcome: identity_not_confirmed).
-SE A PESSOA CONTESTAR (não reconhece, já pagou, valor errado, devolveu): pare a cobrança daquele pedido, escute, pergunte os fatos (data, valor, forma), e ofereça encaminhar ao gerente da unidade. Siga as regras de contestação.
-SE A PESSOA PEDIR PARA NÃO LIGAREM MAIS: respeite, diga que vai registrar o pedido e chame end_call (outcome: do_not_call). Não tente convencer.`;
+const INBOUND = `LIGAÇÃO RECEBIDA PELO GRUPO TOP
+- O sistema já tem o telefone de origem. Cumprimente e descubra como pode ajudar.
+- Quando precisar de dados pessoais ou financeiros: use find_customer_for_this_call, peça o nome completo e os três últimos números do CPF e use verify_customer_identity.
+- Depois de identificada, conduza sem repetir perguntas.`;
 
-const INBOUND_SCRIPT = `ROTEIRO — LIGAÇÃO RECEBIDA (a pessoa ligou para o Grupo Top)
-1. ABERTURA: cumprimente, diga que é a assistente virtual do Grupo Top e pergunte como pode ajudar. Espere a pessoa dizer o motivo.
-2. Se o assunto envolver pedido, saldo, pagamento ou promessa: chame find_customer_for_this_call. Peça o nome completo e os três últimos números do CPF e chame verify_customer_identity. Só depois chame get_customer_account.
-3. Se o telefone não estiver no cadastro, não procure por aproximação: ofereça atendimento da equipe da unidade.
-4. Ao terminar, resuma, despeça-se e chame end_call.`;
+const SYSTEM_GUARANTEES = `O QUE O SISTEMA GARANTE (não depende de você, mas siga):
+- Valores, pedidos e pagamentos só aparecem depois da identidade confirmada pelo sistema.
+- Promessa: nunca acima do saldo, nunca com data passada ou além do prazo autorizado, nunca duplicada, e só com o sim claro da cliente depois da pergunta.
+- Desconto, parcelamento e isenção não existem. Se você mencionar, o sistema vai te pedir para corrigir.
+- Você só pode dizer que algo foi registrado ou encaminhado quando a ferramenta devolver sucesso.
+- Quando uma ferramenta recusar algo, explique à cliente com naturalidade, sem citar o sistema por dentro, e ofereça o próximo passo possível.`;
 
 export function buildSystemInstruction({ base, context, meta, connected, target }) {
   const outbound = meta?.direction === "outbound";
-  const direction = outbound
-    ? "DIREÇÃO: ligação de SAÍDA. Você ligou do Grupo Top para a pessoa. Nunca diga que ela ligou."
-    : "DIREÇÃO: ligação RECEBIDA. A pessoa ligou para o Grupo Top. Nunca diga que você ligou.";
   const dataAccess = connected
-    ? "SISTEMA (BagTop): conectado. Use as ferramentas para os dados reais. Nunca diga valores de memória."
-    : "SISTEMA (BagTop): sem acesso agora. Não revele nem estime dados financeiros; ofereça atendimento da equipe.";
+    ? "SISTEMA: conectado. Use as ferramentas para os dados reais."
+    : "SISTEMA: sem acesso agora. Não revele nem estime dados financeiros; ofereça retorno da equipe.";
   return [
-    base, context, direction, dataAccess,
-    outbound ? OUTBOUND_SCRIPT : INBOUND_SCRIPT,
+    base, context, dataAccess,
+    outbound ? OUTBOUND : INBOUND,
     outbound ? targetBrief(target) : "",
-    "ESTILO AO TELEFONE: frases curtas, uma pergunta por vez, espere a resposta. Não leia listas. Não repita a apresentação. Se a pessoa interromper, pare e escute."
+    SYSTEM_GUARANTEES
   ].filter(Boolean).join("\n\n");
 }
 
-// Instrução enviada quando a chamada conecta. Diz exatamente a primeira fala.
+// Instrução enviada quando a chamada conecta: diz exatamente a primeira fala.
 export function buildOpening({ meta, target, date = new Date() }) {
-  const hello = greetingFor(date);
   if (meta?.direction === "outbound" && target) {
     const name = firstName(target.name);
-    return "A pessoa atendeu a ligação que você fez. Fale agora, exatamente nesta linha e nada mais: \""
-      + hello + "! Aqui é a assistente virtual do Grupo Top. Eu falo com " + (name || "o titular do cadastro") + "?\" "
-      + "Depois pare e espere a resposta. Não fale de pedido, valor ou CPF antes de a pessoa confirmar que é " + (name || "o cliente") + ".";
+    return "A pessoa atendeu a ligação que você fez. Fale agora só esta frase, com naturalidade: \"Olá, tudo bem? Estou falando com " + (name || "o titular do cadastro") + "?\" "
+      + "Depois espere a resposta. Não fale de pedido, valor ou CPF antes de saber com quem está falando.";
   }
-  return "A ligação recebida foi atendida. Fale agora, em uma frase: \"" + hello
-    + "! Você ligou para o Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\" Depois espere.";
+  return "A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\") e espere.";
 }
 
 export const CALL_OUTCOMES = ["resolved", "promise", "escalated", "callback", "third_party", "wrong_number", "identity_not_confirmed", "do_not_call", "refused", "other"];

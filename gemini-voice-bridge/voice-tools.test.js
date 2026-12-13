@@ -1,0 +1,94 @@
+// Ferramentas de voz com o sistema (MCP) simulado: as regras rígidas valem no código.
+// Rodar com: node --experimental-test-module-mocks --test voice-tools.test.js
+import { test, mock } from "node:test";
+import assert from "node:assert/strict";
+
+const UNIT = "11111111-1111-1111-1111-111111111111";
+const CLIENT = "22222222-2222-2222-2222-222222222222";
+const ORDER = "33333333-3333-3333-3333-333333333333";
+const calls = [];
+mock.module(new URL("./mcp-client.js", import.meta.url).href, { namedExports: {
+  mcpConnected: async () => true,
+  getMcpUnits: async () => ({ unidades: [{ id: UNIT, nome: "Polo Teste" }] }),
+  callMcpTool: async (name, args) => {
+    calls.push({ name, args });
+    const sql = String(args.sql || "");
+    if (sql.includes("FROM contatocliente")) return { linhas: [{ clienteid: CLIENT, nome: "MARIA TESTE", cpf: "111.222.333-44", unidadeid: UNIT, unidade: "Polo Teste" }] };
+    if (sql.includes("FROM pedido p")) return { linhas: [{ pedidoid: ORDER, pedido: "PD-TESTE", unidadeid: UNIT, unidade: "Polo Teste", saldo: "180.00", status: "COBRADO", investigacao: "N", responsabilidade: "N" }] };
+    if (name === "sistema_api_previa") return { ok: true, codigo_de_confirmacao: "ABC" };
+    if (name === "sistema_api_alterar") return { executado: true, resposta: { result: {} } };
+    return { linhas: [] };
+  }
+}});
+process.env.PROMISES_ENABLED = "true";
+const vt = await import("./voice-tools.js");
+
+const target = { id: CLIENT, ref: "C1", name: "MARIA TESTE", cpf: "11122233344", units: [{ id: UNIT, name: "Polo Teste" }], sharedPhone: false };
+const outbound = (extra = {}) => ({ meta: { direction: "outbound", phone: "5567900000000" }, target: { ...target, ...extra }, candidates: [target] });
+const say = (st, text) => { st.lastUserUtterance = text; st.lastUserUtteranceAt = Date.now() + 1; st.lastSpeaker = "user"; };
+
+test("saída: nada de valores antes de a pessoa confirmar quem é", async () => {
+  const st = outbound();
+  assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "IDENTITY_REQUIRED");
+  say(st, "Não, aqui é a filha dela");
+  assert.equal((await vt.executeVoiceFunction("confirm_called_person", {}, st)).verified, false);
+  assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "IDENTITY_REQUIRED");
+});
+
+test("saída: 'sou eu' confirma sem CPF quando o telefone é de um cadastro só", async () => {
+  const st = outbound();
+  say(st, "Sou eu sim");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.verified, true);
+  assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).total_collectible, 180);
+});
+
+test("saída: telefone compartilhado exige os 3 últimos do CPF", async () => {
+  const st = outbound({ sharedPhone: true });
+  say(st, "Sou eu");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.needs_secure_check, true);
+  assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "IDENTITY_REQUIRED");
+  assert.equal((await vt.executeVoiceFunction("verify_customer_identity", { cpf_last3: "344" }, st)).verified, true);
+});
+
+test("entrada: nome completo e CPF, trava em 2 erros", async () => {
+  const st = { meta: { direction: "inbound", phone: "5567900000000" } };
+  await vt.executeVoiceFunction("find_customer_for_this_call", {}, st);
+  assert.equal((await vt.executeVoiceFunction("verify_customer_identity", { candidate_ref: "C1", full_name: "Maria Teste", cpf_last3: "000" }, st)).verified, false);
+  assert.equal((await vt.executeVoiceFunction("verify_customer_identity", { candidate_ref: "C1", full_name: "Outra Pessoa", cpf_last3: "344" }, st)).verified, false);
+  assert.equal((await vt.executeVoiceFunction("verify_customer_identity", { candidate_ref: "C1", full_name: "Maria Teste", cpf_last3: "344" }, st)).locked, true);
+});
+
+test("promessa: acima do saldo e prazo longo são recusados no código; sem 'sim' nada é gravado", async () => {
+  const st = outbound();
+  say(st, "Sou eu");
+  await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  await vt.executeVoiceFunction("get_customer_account", {}, st);
+  assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 500, due_date: "2099-01-01" }, st)).code, "ABOVE_BALANCE");
+  assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 100, due_date: "2099-01-01" }, st)).code, "TOO_FAR");
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande" }).format(new Date());
+  const prep = await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 100, due_date: today }, st);
+  assert.equal(prep.prepared_only, true);
+  const before = calls.filter(c => c.name === "sistema_api_alterar").length;
+  say(st, "Espera, deixa eu ver");
+  assert.equal((await vt.executeVoiceFunction("confirm_payment_promise", {}, st)).ok, false);
+  assert.equal(calls.filter(c => c.name === "sistema_api_alterar").length, before);
+  say(st, "Pode registrar");
+  assert.equal((await vt.executeVoiceFunction("confirm_payment_promise", {}, st)).executed, true);
+  assert.equal(st.promiseExecuted, true);
+});
+
+test("promessa desligada: recusa e manda passar ao gerente", async () => {
+  process.env.PROMISES_ENABLED = "false";
+  const st = outbound();
+  say(st, "Sou eu");
+  await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  await vt.executeVoiceFunction("get_customer_account", {}, st);
+  const r = await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 100, due_date: "2099-01-01" }, st);
+  assert.equal(r.disabled, true);
+  const o = await vt.executeVoiceFunction("get_allowed_payment_options", {}, st);
+  assert.equal(o.promise_enabled, false);
+  assert.equal(o.discount_allowed, false);
+  process.env.PROMISES_ENABLED = "true";
+});
