@@ -52,6 +52,24 @@ function displayFirst(n) {
   const w = String(n || "").trim().toLowerCase();
   return w ? w.charAt(0).toUpperCase() + w.slice(1) : "";
 }
+// Resumo do histórico para a conversa. O perfil é só uma pista de tom, nunca motivo para pressionar.
+export function summarizeHistory(row) {
+  if (!row) return null;
+  const n = (v) => Number(v || 0);
+  const total = n(row.total_pedidos), settled = n(row.quitados), firstVisit = n(row.quitados_primeira);
+  const broken = n(row.promessas_quebradas), promises = n(row.promessas_total);
+  let profile = "sem_historico";
+  if (total <= 1 && settled === 0) profile = "cliente_nova";
+  else if (settled >= 3 && firstVisit / settled >= 0.8 && broken === 0) profile = "boa_pagadora";
+  else if (broken >= 2 || (settled > 0 && firstVisit / settled < 0.5)) profile = "precisa_de_cuidado";
+  else if (settled > 0) profile = "regular";
+  return {
+    orders_total: total, orders_settled: settled, settled_at_first_visit: firstVisit,
+    customer_since: row.primeiro_pedido || "", last_order: row.ultimo_pedido || "",
+    promises_total: promises, promises_broken: broken, profile,
+    how_to_use: "Use para personalizar com respeito (ex.: reconhecer que ela sempre acertou certinho). Nunca use para envergonhar ou pressionar. Não leia os números como relatório."
+  };
+}
 export function isCollectible(o) {
   return !o.investigation && !o.responsibility && !o.needs_human_review && !o.awaiting_settlement && o.balance > 0;
 }
@@ -133,9 +151,24 @@ export async function loadCustomerAccount(customer) {
     ORDER BY pg.datacadastro DESC
     LIMIT 30
   `;
-  const [orderRows, paymentRows, unitRows] = await Promise.all([
+  // Histórico da cliente (todas as notas nas unidades autorizadas, inclusive as já quitadas).
+  const historySql = `
+    SELECT count(*) AS total_pedidos,
+           count(*) FILTER (WHERE p.status::text IN ('COBRADO','FECHADO') AND COALESCE(p.saldo::numeric,0) <= 0) AS quitados,
+           count(*) FILTER (WHERE p.status::text IN ('COBRADO','FECHADO') AND COALESCE(p.saldo::numeric,0) <= 0
+             AND NOT EXISTS (SELECT 1 FROM pagamentopedido pg WHERE pg.pedidoid = p.id AND pg.tipopagamento::text = 'SEGUNDACOBRANCA')) AS quitados_primeira,
+           min(p.datapedido)::date::text AS primeiro_pedido,
+           max(p.datapedido)::date::text AS ultimo_pedido,
+           (SELECT count(*) FROM promessapagamento pp WHERE pp.clienteid = ${sqlQ(customerId)} AND pp.unidadeid IN (${inUnits}) AND pp.status::text = 'QUEBRADA') AS promessas_quebradas,
+           (SELECT count(*) FROM promessapagamento pp WHERE pp.clienteid = ${sqlQ(customerId)} AND pp.unidadeid IN (${inUnits})) AS promessas_total
+    FROM pedido p
+    WHERE p.clienteid = ${sqlQ(customerId)}
+      AND p.unidadeid IN (${inUnits})
+  `;
+  const [orderRows, paymentRows, unitRows, historyRows] = await Promise.all([
     sqlRows(ordersSql, 100), sqlRows(paymentsSql, 30),
-    sqlRows(`SELECT id::text AS unidadeid, nomefantasia AS unidade, COALESCE(enviodepromessawhatsapp::text,'N') AS enviodepromessawhatsapp FROM unidade WHERE id IN (${inUnits})`, 50)
+    sqlRows(`SELECT id::text AS unidadeid, nomefantasia AS unidade, COALESCE(enviodepromessawhatsapp::text,'N') AS enviodepromessawhatsapp FROM unidade WHERE id IN (${inUnits})`, 50),
+    sqlRows(historySql, 1).catch(() => [])
   ]);
   const promiseRaw = await callMcpTool("sistema_api_consultar", {
     caminho: "/desk/promessa/listar", metodo: "POST",
@@ -154,6 +187,7 @@ export async function loadCustomerAccount(customer) {
     unit_id: o.unidadeid, unit: o.unidade, plaza: o.praca,
     status: o.status, balance: Number(o.saldo || 0),
     week: o.semanacobranca, year: o.anocobranca, collection_date: o.datacobranca,
+    settlement_date: String(o.datacobranca || "").slice(0, 10),
     investigation: isFlag(o.investigacao), responsibility: isFlag(o.responsabilidade),
     needs_human_review: String(o.status || "").toUpperCase() === "FECHADO",
     // ABERTURA = mercadoria entregue e acerto ainda não feito pelo vendedor: NÃO é débito.
@@ -174,6 +208,8 @@ export async function loadCustomerAccount(customer) {
     total_in_responsibility_review: Number(responsibilityBalance.toFixed(2)),
     total_awaiting_settlement: Number(awaiting.toFixed(2)),
     note: "Pedidos com awaiting_settlement=true ainda esperam o acerto do vendedor: não são débito e não se cobra. Cobrável é só total_collectible.",
+    upcoming_settlements: orders.filter(o => o.awaiting_settlement).map(o => ({ order_ref: o.ref, segment: o.segment, seller_first_name: o.seller_first_name, settlement_date: o.settlement_date })),
+    history: summarizeHistory(historyRows[0]),
     orders,
     recent_payments: paymentRows.map(p => ({
       order_code: p.pedido, amount: Number(p.valor || 0), form: p.forma,

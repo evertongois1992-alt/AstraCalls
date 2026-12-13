@@ -13,10 +13,11 @@ mock.module(new URL("./mcp-client.js", import.meta.url).href, { namedExports: {
   callMcpTool: async (name, args) => {
     calls.push({ name, args });
     const sql = String(args.sql || "");
+    if (sql.includes("total_pedidos")) return { linhas: [{ total_pedidos: 6, quitados: 5, quitados_primeira: 5, primeiro_pedido: "2025-03-10", ultimo_pedido: "2026-11-20", promessas_quebradas: 0, promessas_total: 1 }] };
     if (sql.includes("FROM contatocliente")) return { linhas: [{ clienteid: CLIENT, nome: "MARIA TESTE", cpf: "111.222.333-44", unidadeid: UNIT, unidade: "Polo Teste" }] };
     if (sql.includes("FROM pedido p")) return { linhas: [
       { pedidoid: ORDER, pedido: "PD-TESTE", unidadeid: UNIT, unidade: "Polo Teste Enxoval", saldo: "180.00", status: "COBRADO", investigacao: "N", responsabilidade: "N", vendedor: "CARLOS", datapedido: "2026-09-01 00:00:00" },
-      { pedidoid: "44444444-4444-4444-4444-444444444444", pedido: "PD-ABERTO", unidadeid: UNIT, unidade: "Polo Teste Semijoias", saldo: "90.00", status: "ABERTURA", investigacao: "N", responsabilidade: "N", vendedor: "ANA", datapedido: "2026-11-20 00:00:00" }
+      { pedidoid: "44444444-4444-4444-4444-444444444444", pedido: "PD-ABERTO", unidadeid: UNIT, unidade: "Polo Teste Semijoias", saldo: "90.00", status: "ABERTURA", investigacao: "N", responsabilidade: "N", vendedor: "ANA", datapedido: "2026-11-20 00:00:00", datacobranca: "2027-01-15 00:00:00" }
     ] };
     if (name === "sistema_api_previa") return { ok: true, codigo_de_confirmacao: "ABC" };
     if (name === "sistema_api_alterar") return { executado: true, resposta: { result: {} } };
@@ -110,4 +111,23 @@ test("nota esperando acerto do vendedor não é débito", async () => {
   assert.equal(acc.orders.find(o => o.code === "PD-TESTE").seller_first_name, "Carlos");
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande" }).format(new Date());
   assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: aberto.ref, amount: 50, due_date: today }, st)).code, "NOT_DUE");
+});
+
+test("histórico e data do acerto chegam só depois da identidade", async () => {
+  const st = outbound();
+  assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "IDENTITY_REQUIRED");
+  say(st, "Sou eu");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.account.history.profile, "boa_pagadora");
+  assert.equal(r.account.history.customer_since, "2025-03-10");
+  assert.deepEqual(r.account.upcoming_settlements.map(u => u.settlement_date), ["2027-01-15"]);
+  assert.equal(r.account.upcoming_settlements[0].segment, "semijoias");
+});
+
+test("perfil do histórico", () => {
+  assert.equal(vt.summarizeHistory({ total_pedidos: 1, quitados: 0 }).profile, "cliente_nova");
+  assert.equal(vt.summarizeHistory({ total_pedidos: 8, quitados: 6, quitados_primeira: 6 }).profile, "boa_pagadora");
+  assert.equal(vt.summarizeHistory({ total_pedidos: 8, quitados: 6, quitados_primeira: 6, promessas_quebradas: 2 }).profile, "precisa_de_cuidado");
+  assert.equal(vt.summarizeHistory({ total_pedidos: 4, quitados: 2, quitados_primeira: 1 }).profile, "regular");
+  assert.equal(vt.summarizeHistory(null), null);
 });
