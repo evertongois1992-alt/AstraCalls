@@ -195,8 +195,8 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "confirm_called_person",
-      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). O sistema confere a resposta e diz se já pode falar do assunto ou se precisa de confirmação segura pelo CPF.",
-      behavior: "BLOCKING",
+      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apresente-se como assistente virtual do Grupo Top. O sistema diz se já pode falar do assunto (e já devolve a conta) ou se precisa de confirmação segura pelo CPF.",
+      behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
     {
@@ -306,7 +306,10 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       }
       callState.verifiedCustomer = { id: target.id, name: target.name, units: target.units };
       callState.verifiedHow = "confirmed_by_name";
-      return { ok: true, verified: true, message: "Pode seguir: apresente-se como assistente virtual do Grupo Top e diga o motivo. Para valores, consulte get_customer_account." };
+      // Já devolve a conta para evitar uma segunda consulta (e mais uma pausa) na conversa.
+      const account = await loadCustomerAccount(callState.verifiedCustomer);
+      callState.accountSummary = account;
+      return { ok: true, verified: true, account, message: "Identidade confirmada. Diga o motivo de forma natural, com base na conta abaixo. Não leia a lista: fale do que importa." };
     }
     case "get_allowed_payment_options": {
       return { ok: true, ...allowedPaymentOptions(process.env), message: "Ofereça só o que está como permitido aqui." };

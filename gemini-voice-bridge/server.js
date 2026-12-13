@@ -25,6 +25,7 @@ const {
 if (!GEMINI_API_KEY || !ASTRACALLS_BASE_URL || !ASTRACALLS_API_KEY) {
   throw new Error("Configure GEMINI_API_KEY, ASTRACALLS_BASE_URL e ASTRACALLS_API_KEY.");
 }
+const NON_BLOCKING_TOOLS = new Set(getVoiceFunctionDeclarations().filter(d => d.behavior === "NON_BLOCKING").map(d => d.name));
 const COLLECTION_CONTEXT = await readFile(new URL("./cobranca-context.md", import.meta.url), "utf8");
 // Personalidade e jeito de conversar (agente-prompt.md). SYSTEM_INSTRUCTION no Coolify substitui, se existir.
 const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prompt.md", import.meta.url), "utf8");
@@ -122,7 +123,10 @@ async function dispatchToolCall(callId, gemini, callState, fc) {
     }
     const result = await executeVoiceFunction(fc.name, args, callState, { sendWhatsAppText });
     console.log("Ferramenta de voz:", fc.name, "ok:", !!result.ok);
-    gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: result }] });
+    // Consultas sem bloqueio: a IA termina a frase que está falando e só depois usa o resultado,
+    // em vez de ficar em silêncio esperando (no teste das 18h24 não havia essas pausas).
+    const response = NON_BLOCKING_TOOLS.has(fc.name) ? { ...result, scheduling: "WHEN_IDLE" } : result;
+    gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response }] });
   } catch (err) {
     console.error("Falha na ferramenta de voz:", fc.name, String(err.message || err).slice(0, 250));
     gemini.sendToolResponse({ functionResponses: [{

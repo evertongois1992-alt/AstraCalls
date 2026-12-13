@@ -43,6 +43,7 @@ test("saída: 'sou eu' confirma sem CPF quando o telefone é de um cadastro só"
   say(st, "Sou eu sim");
   const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
   assert.equal(r.verified, true);
+  assert.equal(r.account.total_collectible, 180); // já vem junto, sem segunda consulta
   assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).total_collectible, 180);
 });
 
