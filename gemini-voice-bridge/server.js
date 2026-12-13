@@ -8,6 +8,7 @@ import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } fro
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
 import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech } from "./rules.js";
+import { createCapacity } from "./capacity.js";
 
 const {
   GEMINI_API_KEY,
@@ -30,9 +31,13 @@ const COLLECTION_CONTEXT = await readFile(new URL("./cobranca-context.md", impor
 // Personalidade e jeito de conversar (agente-prompt.md). SYSTEM_INSTRUCTION no Coolify substitui, se existir.
 const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prompt.md", import.meta.url), "utf8");
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
-const active = new Map();
-const pendingOutbound = new Map();
-let pendingCall = false;
+// Até MAX_CONCURRENT_CALLS ligações ao mesmo tempo (padrão 5). O AstraCalls aceita até
+// WACALLS_MAX_CALLS por sessão (padrão 8); a conta do Gemini também tem limite de sessões ao vivo.
+const capacity = createCapacity(process.env.MAX_CONCURRENT_CALLS || 5);
+const MAX_CONCURRENT_CALLS = capacity.limit;
+const { active, pendingOutbound, pendingIncoming } = capacity.state;
+const hasFreeSlot = capacity.hasFreeSlot;
+const phoneBusy = capacity.phoneBusy;
 let sessionId = ASTRACALLS_SESSION_ID;
 
 const json = (res, status, body) => {
@@ -243,14 +248,15 @@ function closeCall(id) {
 }
 async function answerIncoming(event) {
   if (event.source && event.source !== "whatsapp") return;
-  if (event.video || active.size || pendingCall || pendingOutbound.size) return;
-  const sid = await resolveSession();
-  if (event.sessionId !== sid || active.size || pendingCall || pendingOutbound.size) return;
-  pendingCall = true;
+  if (event.video || active.has(event.id) || pendingIncoming.has(event.id)) return;
+  if (!hasFreeSlot()) { console.log("Chamada recebida não atendida: limite de", MAX_CONCURRENT_CALLS, "ligações simultâneas."); return; }
+  pendingIncoming.add(event.id);
   try {
+    const sid = await resolveSession();
+    if (event.sessionId !== sid) return;
     await api("/api/sessions/" + encodeURIComponent(sid) + "/calls/" + encodeURIComponent(event.id) + "/accept", { method: "POST", body: "{}" });
     await runCall(event.id, { direction: "inbound", phone: event.phone || event.peer || "" });
-  } finally { pendingCall = false; }
+  } finally { pendingIncoming.delete(event.id); }
 }
 // Antes de discar, a equipe escolhe QUEM vai receber a ligação. Assim a assistente
 // já sabe para quem liga e por quê, e não precisa abrir pedindo CPF a um desconhecido.
@@ -286,7 +292,7 @@ async function lookupOutboundTarget(phone) {
 }
 async function startOutboundCall(phone, candidateRef) {
   if (!(await mcpConnected())) throw new Error("Conecte o MCP do BagTop antes de iniciar uma cobrança com dados reais.");
-  if (active.size || pendingCall || pendingOutbound.size) throw new Error("Já existe uma chamada em andamento.");
+  if (!hasFreeSlot()) throw new Error("Já há " + MAX_CONCURRENT_CALLS + " ligações em andamento. Espere uma terminar.");
   if (!withinCallingHours()) throw new Error("Fora do horário de ligação de cobrança (" + (process.env.OUTBOUND_HOURS || "8-20") + "h, horário de MS).");
   const number = digits(phone);
   const lookup = outboundLookups.get(number);
@@ -301,18 +307,27 @@ async function startOutboundCall(phone, candidateRef) {
         ? "Esse cliente só tem pedidos em investigação, responsabilidade, fechados com saldo ou esperando acerto. Isso vai para o gerente ou para o vendedor, não para ligação automática."
         : "Esse cliente não tem saldo em aberto. Não vou ligar.");
   }
-  const sid = await resolveSession();
-  const result = await api("/api/sessions/" + encodeURIComponent(sid) + "/calls", {
-    method: "POST",
-    body: JSON.stringify({ phone: number, video: false, record: false })
-  });
-  const callId = result?.call?.callId || result?.callId;
-  if (!callId) throw new Error("AstraCalls não retornou o identificador da chamada.");
-  outboundLookups.delete(number);
-  pendingOutbound.set(callId, {
-    direction: "outbound", phone: number,
-    target: { id: target.id, ref: target.ref, name: target.name, cpf: target.cpf, units: target.units, openOrders: target.account.collectible_orders, sharedPhone: lookup.candidates.length > 1 }
-  });
+  if (phoneBusy(number)) throw new Error("Já existe uma ligação em andamento para esse número.");
+  if (!hasFreeSlot()) throw new Error("Já há " + MAX_CONCURRENT_CALLS + " ligações em andamento. Espere uma terminar.");
+  let callId;
+  if (!capacity.reserve()) throw new Error("Já há " + MAX_CONCURRENT_CALLS + " ligações em andamento. Espere uma terminar.");
+  try {
+    const sid = await resolveSession();
+    const result = await api("/api/sessions/" + encodeURIComponent(sid) + "/calls", {
+      method: "POST",
+      body: JSON.stringify({ phone: number, video: false, record: false })
+    });
+    callId = result?.call?.callId || result?.callId;
+    if (!callId) throw new Error("AstraCalls não retornou o identificador da chamada.");
+    outboundLookups.delete(number);
+    pendingOutbound.set(callId, {
+      direction: "outbound", phone: number,
+      target: { id: target.id, ref: target.ref, name: target.name, cpf: target.cpf, units: target.units, openOrders: target.account.collectible_orders, sharedPhone: lookup.candidates.length > 1 }
+    });
+    // Se ninguém atender e o AstraCalls não avisar o fim, libera a vaga depois de 90 s.
+    const id = callId;
+    setTimeout(() => { if (pendingOutbound.has(id)) { pendingOutbound.delete(id); console.log("Vaga liberada: ligação sem resposta", id); } }, 90000).unref();
+  } finally { capacity.release(); }
   return { ok: true, callId, status: "ringing", customer: displayName(target.name) };
 }
 async function startSSE() {
@@ -379,10 +394,10 @@ el.appendChild(btn);list.appendChild(el);}
 async function requestHandler(req, res) {
   const url = new URL(req.url || "/", "http://localhost");
   if (req.method === "GET" && url.pathname === "/health") {
-    return json(res, 200, { ok: true, service: "astracalls-gemini-live-bridge", model: GEMINI_MODEL, activeCalls: active.size });
+    return json(res, 200, { ok: true, service: "astracalls-gemini-live-bridge", model: GEMINI_MODEL, activeCalls: active.size, maxConcurrentCalls: MAX_CONCURRENT_CALLS });
   }
   if (req.method === "GET" && url.pathname === "/status") {
-    return json(res, 200, { ok: true, sessionConfigured: !!sessionId, activeCalls: active.size, pendingOutbound: pendingOutbound.size, model: GEMINI_MODEL, mcpConnected: await mcpConnected() });
+    return json(res, 200, { ok: true, sessionConfigured: !!sessionId, activeCalls: active.size, pendingOutbound: pendingOutbound.size, pendingIncoming: pendingIncoming.size, maxConcurrentCalls: MAX_CONCURRENT_CALLS, model: GEMINI_MODEL, mcpConnected: await mcpConnected() });
   }
   if (req.method === "GET" && url.pathname === "/connect") {
     if (!connectCodeMatches(url.searchParams.get("code"))) return html(res, 403, "Acesso não autorizado.");
