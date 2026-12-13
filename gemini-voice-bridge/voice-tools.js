@@ -195,7 +195,7 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "confirm_called_person",
-      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apresente-se como assistente virtual do Grupo Top. O sistema diz se já pode falar do assunto (e já devolve a conta) ou se precisa de confirmação segura pelo CPF.",
+      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apenas se apresente como assistente virtual do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema diz se já pode falar do assunto (e já devolve a conta) ou se precisa de confirmação segura pelo CPF.",
       behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
