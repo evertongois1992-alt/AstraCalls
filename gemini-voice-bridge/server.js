@@ -5,7 +5,9 @@ import { GoogleGenAI } from "@google/genai";
 import WebSocket from "ws";
 import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
-import { getVoiceFunctionDeclarations, executeVoiceFunction } from "./voice-tools.js";
+import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
+import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
+import { appendUserTranscript, appendModelTranscript, checkModelSpeech } from "./rules.js";
 
 const {
   GEMINI_API_KEY,
@@ -17,13 +19,16 @@ const {
   PORT = "8080",
   AUTO_ANSWER = "true",
   VOICE_ADMIN_CODE = "",
-  SYSTEM_INSTRUCTION = "Você é a assistente virtual de atendimento e cobrança do Grupo Top. Fale em português brasileiro, com naturalidade, educação e objetividade. Seja transparente sobre ser uma IA."
+  SYSTEM_INSTRUCTION = ""
 } = process.env;
 
 if (!GEMINI_API_KEY || !ASTRACALLS_BASE_URL || !ASTRACALLS_API_KEY) {
   throw new Error("Configure GEMINI_API_KEY, ASTRACALLS_BASE_URL e ASTRACALLS_API_KEY.");
 }
+const NON_BLOCKING_TOOLS = new Set(getVoiceFunctionDeclarations().filter(d => d.behavior === "NON_BLOCKING").map(d => d.name));
 const COLLECTION_CONTEXT = await readFile(new URL("./cobranca-context.md", import.meta.url), "utf8");
+// Personalidade e jeito de conversar (agente-prompt.md). SYSTEM_INSTRUCTION no Coolify substitui, se existir.
+const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prompt.md", import.meta.url), "utf8");
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 const active = new Map();
 const pendingOutbound = new Map();
@@ -78,22 +83,50 @@ async function sendWhatsAppText(phone, text) {
     body: JSON.stringify({ to: digits(phone), text })
   });
 }
-function buildSystemInstruction(meta, connected) {
-  const direction = meta.direction === "outbound"
-    ? "DIREÇÃO: ligação de SAÍDA. Você está ligando do Grupo Top para a pessoa. Diga que está ligando; nunca diga que a pessoa ligou."
-    : "DIREÇÃO: ligação de ENTRADA. A pessoa ligou para o Grupo Top. Diga que ela ligou; nunca diga que você iniciou a chamada.";
-  const dataAccess = connected
-    ? "MCP DO BAGTOP: conectado. Use as ferramentas para consultar os dados reais. Não responda valores de memória."
-    : "MCP DO BAGTOP: ainda não autorizado. Não revele nem estime dados financeiros; diga que não consegue consultar agora e ofereça atendimento humano.";
-  return [SYSTEM_INSTRUCTION, COLLECTION_CONTEXT, direction, dataAccess,
-    "FLUXO OBRIGATÓRIO: no início chame find_customer_for_this_call. Depois confirme nome completo e os três últimos dígitos do CPF usando verify_customer_identity. Só então chame get_customer_account e fale sobre valores. Não pule a verificação."].join("\n\n");
+// Desliga a chamada depois que a despedida terminou de tocar (fila de áudio vazia por ~1s).
+function scheduleHangup(callId, reason) {
+  const s = active.get(callId);
+  if (!s || s.hangupScheduled) return;
+  s.hangupScheduled = true;
+  const startedAt = Date.now();
+  const tick = setInterval(async () => {
+    const st = active.get(callId);
+    if (!st || st.closed) return clearInterval(tick);
+    const quietFor = Date.now() - (st.callState.lastAudioAt || 0);
+    const drained = st.playout.queue.length === 0;
+    const elapsed = Date.now() - startedAt;
+    // Espera a despedida: se a fala veio depois do pedido, desliga quando ela termina;
+    // se já tinha sido dita antes, espera no mínimo 4 s. Nunca passa de 15 s.
+    const spokeAfter = (st.callState.lastAudioAt || 0) > startedAt;
+    if (((spokeAfter || elapsed >= 4000) && drained && quietFor >= 1200) || elapsed >= 15000) {
+      clearInterval(tick);
+      try {
+        const sid = await resolveSession();
+        await api("/api/sessions/" + encodeURIComponent(sid) + "/calls/" + encodeURIComponent(callId), { method: "DELETE" });
+      } catch (err) { console.error("Falha ao desligar:", String(err.message || err).slice(0, 200)); }
+      console.log("Chamada encerrada pela assistente:", callId, reason || "");
+      closeCall(callId);
+    }
+  }, 200);
 }
 async function dispatchToolCall(callId, gemini, callState, fc) {
   try {
     const args = typeof fc.args === "string" ? JSON.parse(fc.args) : (fc.args || {});
+    if (fc.name === "end_call") {
+      const outcome = CALL_OUTCOMES.includes(args.outcome) ? args.outcome : "other";
+      callState.outcome = { outcome, callback_time: String(args.callback_time || "").slice(0, 80), note: String(args.note || "").slice(0, 300), at: new Date().toISOString() };
+      // Log sem CPF nem valores: só o resultado, para a equipe acompanhar o piloto.
+      console.log("Resultado da ligação:", JSON.stringify({ callId, direction: callState.meta.direction, customer: callState.target ? displayName(callState.target.name) : (callState.verifiedCustomer ? displayName(callState.verifiedCustomer.name) : ""), ...callState.outcome }));
+      gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: { ok: true, message: "Ligação será encerrada. Não fale mais nada." } }] });
+      scheduleHangup(callId, outcome);
+      return;
+    }
     const result = await executeVoiceFunction(fc.name, args, callState, { sendWhatsAppText });
     console.log("Ferramenta de voz:", fc.name, "ok:", !!result.ok);
-    gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: result }] });
+    // Consultas sem bloqueio: a IA termina a frase que está falando e só depois usa o resultado,
+    // em vez de ficar em silêncio esperando (no teste das 18h24 não havia essas pausas).
+    const response = NON_BLOCKING_TOOLS.has(fc.name) ? { ...result, scheduling: "WHEN_IDLE" } : result;
+    gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response }] });
   } catch (err) {
     console.error("Falha na ferramenta de voz:", fc.name, String(err.message || err).slice(0, 250));
     gemini.sendToolResponse({ functionResponses: [{
@@ -106,9 +139,13 @@ async function runCall(callId, meta = {}) {
   if (active.has(callId)) return;
   const sid = await resolveSession();
   const playout = new PcmPlayout();
+  const target = meta.target || null;
   const callState = {
     meta: { direction: meta.direction || "inbound", phone: meta.phone || "" },
-    candidates: [],
+    target,
+    candidates: target ? [target] : [],
+    lastAudioAt: 0,
+    outcome: null,
     verifiedCustomer: null,
     accountSummary: null,
     lastUserUtterance: "",
@@ -124,7 +161,7 @@ async function runCall(callId, meta = {}) {
     model: GEMINI_MODEL,
     config: {
       responseModalities: ["AUDIO"],
-      systemInstruction: buildSystemInstruction(callState.meta, connected),
+      systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target }),
       tools: [{ functionDeclarations: getVoiceFunctionDeclarations() }],
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } } },
       inputAudioTranscription: {},
@@ -134,8 +171,15 @@ async function runCall(callId, meta = {}) {
     callbacks: {
       onmessage: (message) => {
         if (message.serverContent?.inputTranscription?.text) {
-          callState.lastUserUtterance = message.serverContent.inputTranscription.text;
-          callState.lastUserUtteranceAt = Date.now();
+          appendUserTranscript(callState, message.serverContent.inputTranscription.text);
+        }
+        if (message.serverContent?.outputTranscription?.text) {
+          // Vigia do que a IA falou: desconto, parcelamento, ameaça ou "registrei" sem sucesso do sistema.
+          const said = appendModelTranscript(callState, message.serverContent.outputTranscription.text);
+          for (const v of checkModelSpeech(said, callState)) {
+            console.warn("Regra de fala acionada:", v.id, "chamada", callId);
+            try { gemini.sendRealtimeInput({ text: v.correction }); } catch {}
+          }
         }
         if (message.serverContent?.interrupted) playout.interrupt();
         const parts = message.serverContent?.modelTurn?.parts || [];
@@ -143,6 +187,7 @@ async function runCall(callId, meta = {}) {
           const data = part.inlineData?.data;
           if (data && (!part.inlineData.mimeType || part.inlineData.mimeType.startsWith("audio/pcm"))) {
             playout.push(Buffer.from(data, "base64"));
+            callState.lastAudioAt = Date.now();
           }
         }
         if (message.serverContent?.turnComplete || message.serverContent?.generationComplete) playout.finish();
@@ -168,10 +213,7 @@ async function runCall(callId, meta = {}) {
       const frame = playout.nextFrame();
       if (frame) astra.send(frame, { binary: true });
     }, FRAME_MS);
-    const opening = callState.meta.direction === "outbound"
-      ? "A ligação de saída foi atendida. Apresente-se como assistente virtual do Grupo Top, diga que está ligando para tratar de um acerto e use find_customer_for_this_call para localizar o cadastro antes de falar de valores."
-      : "A ligação recebida foi atendida. Apresente-se como assistente virtual do Grupo Top, acolha a pessoa e use find_customer_for_this_call para localizar o cadastro antes de falar de valores.";
-    gemini.sendRealtimeInput({ text: opening });
+    gemini.sendRealtimeInput({ text: buildOpening({ meta: callState.meta, target }) });
   });
   astra.on("message", (data, isBinary) => {
     if (isBinary) {
@@ -196,6 +238,7 @@ function closeCall(id) {
   console.log("PCM playout stats:", JSON.stringify(s.playout.stats));
   try { s.astra.close(); } catch {}
   try { s.gemini.close(); } catch {}
+  if (!s.callState.outcome) console.log("Resultado da ligação:", JSON.stringify({ callId: id, direction: s.callState.meta.direction, outcome: "hung_up_without_close" }));
   console.log("Sessão de voz finalizada:", id);
 }
 async function answerIncoming(event) {
@@ -209,11 +252,55 @@ async function answerIncoming(event) {
     await runCall(event.id, { direction: "inbound", phone: event.phone || event.peer || "" });
   } finally { pendingCall = false; }
 }
-async function startOutboundCall(phone) {
+// Antes de discar, a equipe escolhe QUEM vai receber a ligação. Assim a assistente
+// já sabe para quem liga e por quê, e não precisa abrir pedindo CPF a um desconhecido.
+const outboundLookups = new Map(); // telefone -> { at, candidates }
+const LOOKUP_TTL_MS = 10 * 60 * 1000;
+function summarizeForOperator(account) {
+  return {
+    total_collectible: account.total_collectible,
+    total_in_investigation: account.total_in_investigation,
+    total_in_responsibility_review: account.total_in_responsibility_review,
+    open_orders: account.orders.length,
+    collectible_orders: account.orders.filter(isCollectible).length,
+    total_awaiting_settlement: account.total_awaiting_settlement
+  };
+}
+async function lookupOutboundTarget(phone) {
   if (!(await mcpConnected())) throw new Error("Conecte o MCP do BagTop antes de iniciar uma cobrança com dados reais.");
-  if (active.size || pendingCall || pendingOutbound.size) throw new Error("Já existe uma chamada em andamento.");
   const number = digits(phone);
   if (number.length < 10 || number.length > 15) throw new Error("Informe um telefone com DDI e DDD.");
+  const found = await findCustomersByPhone(number);
+  if (!found.ok) throw new Error(found.code === "NO_UNIT_SCOPE" ? "Seu usuário não tem unidade autorizada para consulta." : "Telefone inválido.");
+  if (!found.candidates.length) throw new Error("Esse telefone não está no cadastro de nenhum cliente das suas unidades. Não vou ligar.");
+  const candidates = [];
+  for (const c of found.candidates.slice(0, 5)) {
+    const account = await loadCustomerAccount(c);
+    candidates.push({ ...c, account: summarizeForOperator(account) });
+  }
+  outboundLookups.set(number, { at: Date.now(), candidates });
+  return {
+    ok: true,
+    candidates: candidates.map(c => ({ candidate_ref: c.ref, name: displayName(c.name), units: c.units.map(u => u.name), ...c.account }))
+  };
+}
+async function startOutboundCall(phone, candidateRef) {
+  if (!(await mcpConnected())) throw new Error("Conecte o MCP do BagTop antes de iniciar uma cobrança com dados reais.");
+  if (active.size || pendingCall || pendingOutbound.size) throw new Error("Já existe uma chamada em andamento.");
+  if (!withinCallingHours()) throw new Error("Fora do horário de ligação de cobrança (" + (process.env.OUTBOUND_HOURS || "8-20") + "h, horário de MS).");
+  const number = digits(phone);
+  const lookup = outboundLookups.get(number);
+  if (!lookup || Date.now() - lookup.at > LOOKUP_TTL_MS) throw new Error("Busque o cliente antes de ligar.");
+  const target = lookup.candidates.find(c => c.ref === String(candidateRef || ""));
+  if (!target) throw new Error("Escolha o cliente que vai receber a ligação.");
+  if (!(target.account.total_collectible > 0)) {
+    throw new Error(target.account.total_awaiting_settlement > 0
+      && !(target.account.total_in_investigation || target.account.total_in_responsibility_review)
+      ? "Esse cliente só tem nota esperando o acerto do vendedor. Ainda não é débito, então não vou ligar."
+      : target.account.open_orders
+        ? "Esse cliente só tem pedidos em investigação, responsabilidade, fechados com saldo ou esperando acerto. Isso vai para o gerente ou para o vendedor, não para ligação automática."
+        : "Esse cliente não tem saldo em aberto. Não vou ligar.");
+  }
   const sid = await resolveSession();
   const result = await api("/api/sessions/" + encodeURIComponent(sid) + "/calls", {
     method: "POST",
@@ -221,8 +308,12 @@ async function startOutboundCall(phone) {
   });
   const callId = result?.call?.callId || result?.callId;
   if (!callId) throw new Error("AstraCalls não retornou o identificador da chamada.");
-  pendingOutbound.set(callId, { direction: "outbound", phone: number });
-  return { ok: true, callId, status: "ringing" };
+  outboundLookups.delete(number);
+  pendingOutbound.set(callId, {
+    direction: "outbound", phone: number,
+    target: { id: target.id, ref: target.ref, name: target.name, cpf: target.cpf, units: target.units, openOrders: target.account.collectible_orders, sharedPhone: lookup.candidates.length > 1 }
+  });
+  return { ok: true, callId, status: "ringing", customer: displayName(target.name) };
 }
 async function startSSE() {
   const sid = await resolveSession();
@@ -265,7 +356,25 @@ async function startSSE() {
 }
 function dialPage(code) {
   const safeCode = JSON.stringify(code);
-  return "<!doctype html><html lang='pt-BR'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Grupo Top — Ligação com Gemini</title><style>body{font-family:Arial,sans-serif;background:#f3f5f7;margin:0;display:grid;min-height:100vh;place-items:center}.card{background:white;padding:28px;border-radius:18px;max-width:420px;width:calc(100% - 56px);box-shadow:0 8px 35px #0001}h1{font-size:22px;color:#173344}p{color:#53616b;line-height:1.45}input,button{width:100%;box-sizing:border-box;padding:14px;border-radius:10px;font-size:16px;margin-top:10px}input{border:1px solid #ccd4da}button{border:0;background:#173d50;color:white;font-weight:700;cursor:pointer}#status{margin-top:14px;font-size:14px}</style><div class='card'><h1>Grupo Top — Cobrança por voz</h1><p>Informe o WhatsApp do cliente. O AstraCalls fará a ligação e o Gemini conduzirá a conversa após a pessoa atender.</p><form id='f'><input id='phone' type='tel' placeholder='Ex.: 5567999999999' required><button id='b'>Ligar com Gemini</button></form><div id='status'></div></div><script>const code=" + safeCode + ";document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();const b=document.getElementById('b');const s=document.getElementById('status');b.disabled=true;s.textContent='Iniciando chamada...';try{const r=await fetch('/outbound',{method:'POST',headers:{'content-type':'application/json','x-voice-admin-code':code},body:JSON.stringify({phone:document.getElementById('phone').value})});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'Não foi possível iniciar');s.textContent='Chamada iniciada. ID: '+d.callId+'. O Gemini assume quando o cliente atender.';}catch(err){s.textContent=err.message;b.disabled=false;}});</script></html>";
+  return `<!doctype html><html lang='pt-BR'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Grupo Top — Cobrança por voz</title>
+<style>body{font-family:Arial,sans-serif;background:#f3f5f7;margin:0;display:grid;min-height:100vh;place-items:center}.card{background:white;padding:28px;border-radius:18px;max-width:460px;width:calc(100% - 56px);box-shadow:0 8px 35px #0001}h1{font-size:22px;color:#173344}p{color:#53616b;line-height:1.45}input,button{width:100%;box-sizing:border-box;padding:14px;border-radius:10px;font-size:16px;margin-top:10px}input{border:1px solid #ccd4da}button{border:0;background:#173d50;color:white;font-weight:700;cursor:pointer}button:disabled{opacity:.5}.c{border:1px solid #dde3e8;border-radius:12px;padding:12px;margin-top:10px}.c b{color:#173344}.c small{color:#53616b;display:block;margin-top:4px}#status{margin-top:14px;font-size:14px}</style>
+<div class='card'><h1>Grupo Top — Cobrança por voz</h1><p>1. Informe o WhatsApp e busque o cliente. 2. Confira quem é e o saldo. 3. Ligue. A assistente abre dizendo quem é, chama o cliente pelo nome e só pede o CPF depois de dizer o motivo.</p>
+<form id='f'><input id='phone' type='tel' placeholder='Ex.: 5567999999999' required><button id='b'>Buscar cliente</button></form><div id='list'></div><div id='status'></div></div>
+<script>
+const code=${safeCode};
+const brl=v=>Number(v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+const s=document.getElementById('status'),list=document.getElementById('list');
+async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-voice-admin-code':code},body:JSON.stringify(body)});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'Não foi possível concluir');return d;}
+document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();list.innerHTML='';s.textContent='Buscando no cadastro...';const phone=document.getElementById('phone').value;
+try{const d=await post('/outbound/lookup',{phone});s.textContent='';
+for(const c of d.candidates){const el=document.createElement('div');el.className='c';
+const extra=((c.total_in_investigation||c.total_in_responsibility_review)?' · com o gerente: '+brl(c.total_in_investigation+c.total_in_responsibility_review):'')+(c.total_awaiting_settlement?' · esperando acerto (não é débito): '+brl(c.total_awaiting_settlement):'');
+el.innerHTML='<b></b><small></small>';el.querySelector('b').textContent=c.name;el.querySelector('small').textContent=(c.units||[]).join(', ')+' · a cobrar: '+brl(c.total_collectible)+' em '+c.collectible_orders+' pedido(s)'+extra;
+const btn=document.createElement('button');btn.textContent='Ligar para '+c.name.split(' ')[0];btn.disabled=!(c.total_collectible>0);
+btn.onclick=async()=>{btn.disabled=true;s.textContent='Iniciando chamada...';try{const r=await post('/outbound',{phone,candidate_ref:c.candidate_ref});s.textContent='Chamando '+r.customer+'. A assistente assume quando atenderem.';}catch(err){s.textContent=err.message;btn.disabled=false;}};
+el.appendChild(btn);list.appendChild(el);}
+}catch(err){s.textContent=err.message;}});
+</script></html>`;
 }
 async function requestHandler(req, res) {
   const url = new URL(req.url || "/", "http://localhost");
@@ -302,12 +411,22 @@ async function requestHandler(req, res) {
     if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return html(res, 403, "Acesso não autorizado.");
     return html(res, 200, dialPage(code));
   }
+  if (req.method === "POST" && url.pathname === "/outbound/lookup") {
+    const code = req.headers["x-voice-admin-code"] || "";
+    if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
+    try {
+      const body = JSON.parse(await readBody(req) || "{}");
+      return json(res, 200, await lookupOutboundTarget(body.phone));
+    } catch (err) {
+      return json(res, 400, { ok: false, error: String(err.message || err) });
+    }
+  }
   if (req.method === "POST" && url.pathname === "/outbound") {
     const code = req.headers["x-voice-admin-code"] || "";
     if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
     try {
       const body = JSON.parse(await readBody(req) || "{}");
-      const result = await startOutboundCall(body.phone);
+      const result = await startOutboundCall(body.phone, body.candidate_ref);
       return json(res, 200, result);
     } catch (err) {
       return json(res, 400, { ok: false, error: String(err.message || err) });

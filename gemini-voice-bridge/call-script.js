@@ -1,0 +1,99 @@
+// Roteiro da ligação: funções puras (sem rede), testadas em call-script.test.js.
+// Aqui fica a "lógica de conversa": quem fala, como abre, quando confirmar identidade.
+
+const TZ = "America/Campo_Grande";
+
+function localParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: TZ, hour: "numeric", hourCycle: "h23", weekday: "short"
+  }).formatToParts(date);
+  const get = (t) => parts.find(p => p.type === t)?.value;
+  return { hour: Number(get("hour")), weekday: get("weekday") };
+}
+
+export function greetingFor(date = new Date()) {
+  const { hour } = localParts(date);
+  if (hour < 12) return "Bom dia";
+  if (hour < 18) return "Boa tarde";
+  return "Boa noite";
+}
+
+const LOWER = new Set(["da", "de", "do", "das", "dos", "e"]);
+export function displayName(full) {
+  return String(full || "").trim().toLowerCase().split(/\s+/).filter(Boolean)
+    .map((w, i) => (i > 0 && LOWER.has(w)) ? w : w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+export function firstName(full) {
+  return displayName(full).split(" ")[0] || "";
+}
+
+// Horário permitido para ligação de cobrança (padrão: seg a sáb, 8h às 20h, horário de MS).
+// OUTBOUND_HOURS="8-20" e OUTBOUND_DAYS="Mon,Tue,Wed,Thu,Fri,Sat" mudam o padrão.
+export function withinCallingHours(date = new Date(), env = process.env) {
+  const [start, end] = String(env.OUTBOUND_HOURS || "8-20").split("-").map(Number);
+  const days = String(env.OUTBOUND_DAYS || "Mon,Tue,Wed,Thu,Fri,Sat").split(",").map(s => s.trim());
+  const { hour, weekday } = localParts(date);
+  return days.includes(weekday) && hour >= start && hour < end;
+}
+
+// O que a IA pode saber ANTES de confirmar a identidade numa ligação de saída:
+// nome, unidade e que existe acerto em aberto. Nada de valores ou itens.
+export function targetBrief(target) {
+  if (!target) return "";
+  const units = [...new Set((target.units || []).map(u => u.name).filter(Boolean))];
+  return [
+    "CLIENTE DESTA LIGAÇÃO (o sistema já identificou o cadastro pelo telefone antes de discar):",
+    "- Nome no cadastro: " + displayName(target.name) + " (chame de " + firstName(target.name) + ").",
+    units.length ? "- Unidade: " + units.join(", ") + "." : "",
+    "- Motivo: acerto de pedido em aberto com o Grupo Top" + (target.openOrders > 1 ? " (" + target.openOrders + " pedidos)" : "") + ".",
+    target.sharedPhone
+      ? "- ATENÇÃO: este telefone aparece em mais de um cadastro. Depois que a pessoa confirmar o nome, peça os três últimos números do CPF (confirmação segura) antes de qualquer valor."
+      : "- Telefone de um único cadastro: se a pessoa confirmar que é " + firstName(target.name) + ", use confirm_called_person; não peça CPF como padrão.",
+    "- Você ainda NÃO sabe valores. Eles só chegam por get_customer_account, depois da identidade confirmada pelo sistema."
+  ].filter(Boolean).join("\n");
+}
+
+const OUTBOUND = `LIGAÇÃO FEITA PELO GRUPO TOP
+- Sua primeira fala é simples: "Olá, tudo bem? Estou falando com a [primeiro nome]?" Depois espere.
+- Se a pessoa confirmar: use confirm_called_person. Apresente-se como assistente virtual do Grupo Top e diga com naturalidade que está ligando sobre o acerto de um pedido que ficou em aberto. Daí em diante conduza como uma boa profissional de cobrança.
+- Se o sistema responder que precisa de confirmação segura, peça os três últimos números do CPF de forma leve ("só pra eu confirmar que estou falando com a pessoa certa").
+- Se não for a cliente: diga apenas que esse número consta como contato no cadastro do Grupo Top e pergunte se ela pode atender ou qual o melhor horário. Não diga o motivo. Encerre com end_call (third_party).
+- Número errado: peça desculpas e encerre (wrong_number). Ocupada: combine um horário e encerre (callback). Pediu para não ligarem mais: respeite e encerre (do_not_call).`;
+
+const INBOUND = `LIGAÇÃO RECEBIDA PELO GRUPO TOP
+- O sistema já tem o telefone de origem. Cumprimente e descubra como pode ajudar.
+- Quando precisar de dados pessoais ou financeiros: use find_customer_for_this_call, peça o nome completo e os três últimos números do CPF e use verify_customer_identity.
+- Depois de identificada, conduza sem repetir perguntas.`;
+
+const SYSTEM_GUARANTEES = `O QUE O SISTEMA GARANTE (não depende de você, mas siga):
+- Valores, pedidos e pagamentos só aparecem depois da identidade confirmada pelo sistema.
+- Promessa: nunca acima do saldo, nunca com data passada ou além do prazo autorizado, nunca duplicada, e só com o sim claro da cliente depois da pergunta.
+- Desconto, parcelamento e isenção não existem. Se você mencionar, o sistema vai te pedir para corrigir.
+- Você só pode dizer que algo foi registrado ou encaminhado quando a ferramenta devolver sucesso.
+- Quando uma ferramenta recusar algo, explique à cliente com naturalidade, sem citar o sistema por dentro, e ofereça o próximo passo possível.`;
+
+export function buildSystemInstruction({ base, context, meta, connected, target }) {
+  const outbound = meta?.direction === "outbound";
+  const dataAccess = connected
+    ? "SISTEMA: conectado. Use as ferramentas para os dados reais."
+    : "SISTEMA: sem acesso agora. Não revele nem estime dados financeiros; ofereça retorno da equipe.";
+  return [
+    base, context, dataAccess,
+    outbound ? OUTBOUND : INBOUND,
+    outbound ? targetBrief(target) : "",
+    SYSTEM_GUARANTEES
+  ].filter(Boolean).join("\n\n");
+}
+
+// Instrução enviada quando a chamada conecta: diz exatamente a primeira fala.
+export function buildOpening({ meta, target, date = new Date() }) {
+  if (meta?.direction === "outbound" && target) {
+    const name = firstName(target.name);
+    return "A pessoa atendeu a ligação que você fez. Fale agora só esta frase, com naturalidade: \"Olá, tudo bem? Estou falando com " + (name || "o titular do cadastro") + "?\" "
+      + "Depois espere a resposta. Não fale de pedido, valor ou CPF antes de saber com quem está falando.";
+  }
+  return "A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\") e espere.";
+}
+
+export const CALL_OUTCOMES = ["resolved", "promise", "escalated", "callback", "third_party", "wrong_number", "identity_not_confirmed", "do_not_call", "refused", "other"];
