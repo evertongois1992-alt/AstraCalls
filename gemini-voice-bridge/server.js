@@ -5,7 +5,7 @@ import { GoogleGenAI } from "@google/genai";
 import WebSocket from "ws";
 import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
-import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount } from "./voice-tools.js";
+import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
 import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech } from "./rules.js";
 
@@ -258,7 +258,8 @@ function summarizeForOperator(account) {
     total_in_investigation: account.total_in_investigation,
     total_in_responsibility_review: account.total_in_responsibility_review,
     open_orders: account.orders.length,
-    collectible_orders: account.orders.filter(o => !o.investigation && !o.responsibility && !o.needs_human_review).length
+    collectible_orders: account.orders.filter(isCollectible).length,
+    total_awaiting_settlement: account.total_awaiting_settlement
   };
 }
 async function lookupOutboundTarget(phone) {
@@ -289,9 +290,12 @@ async function startOutboundCall(phone, candidateRef) {
   const target = lookup.candidates.find(c => c.ref === String(candidateRef || ""));
   if (!target) throw new Error("Escolha o cliente que vai receber a ligação.");
   if (!(target.account.total_collectible > 0)) {
-    throw new Error(target.account.open_orders
-      ? "Esse cliente só tem pedidos em investigação, responsabilidade ou fechados com saldo. Isso vai para o gerente, não para ligação automática."
-      : "Esse cliente não tem saldo em aberto. Não vou ligar.");
+    throw new Error(target.account.total_awaiting_settlement > 0
+      && !(target.account.total_in_investigation || target.account.total_in_responsibility_review)
+      ? "Esse cliente só tem nota esperando o acerto do vendedor. Ainda não é débito, então não vou ligar."
+      : target.account.open_orders
+        ? "Esse cliente só tem pedidos em investigação, responsabilidade, fechados com saldo ou esperando acerto. Isso vai para o gerente ou para o vendedor, não para ligação automática."
+        : "Esse cliente não tem saldo em aberto. Não vou ligar.");
   }
   const sid = await resolveSession();
   const result = await api("/api/sessions/" + encodeURIComponent(sid) + "/calls", {
@@ -360,7 +364,7 @@ async function post(path,body){const r=await fetch(path,{method:'POST',headers:{
 document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();list.innerHTML='';s.textContent='Buscando no cadastro...';const phone=document.getElementById('phone').value;
 try{const d=await post('/outbound/lookup',{phone});s.textContent='';
 for(const c of d.candidates){const el=document.createElement('div');el.className='c';
-const extra=(c.total_in_investigation||c.total_in_responsibility_review)?' · com o gerente: '+brl(c.total_in_investigation+c.total_in_responsibility_review):'';
+const extra=((c.total_in_investigation||c.total_in_responsibility_review)?' · com o gerente: '+brl(c.total_in_investigation+c.total_in_responsibility_review):'')+(c.total_awaiting_settlement?' · esperando acerto (não é débito): '+brl(c.total_awaiting_settlement):'');
 el.innerHTML='<b></b><small></small>';el.querySelector('b').textContent=c.name;el.querySelector('small').textContent=(c.units||[]).join(', ')+' · a cobrar: '+brl(c.total_collectible)+' em '+c.collectible_orders+' pedido(s)'+extra;
 const btn=document.createElement('button');btn.textContent='Ligar para '+c.name.split(' ')[0];btn.disabled=!(c.total_collectible>0);
 btn.onclick=async()=>{btn.disabled=true;s.textContent='Iniciando chamada...';try{const r=await post('/outbound',{phone,candidate_ref:c.candidate_ref});s.textContent='Chamando '+r.customer+'. A assistente assume quando atenderem.';}catch(err){s.textContent=err.message;btn.disabled=false;}};

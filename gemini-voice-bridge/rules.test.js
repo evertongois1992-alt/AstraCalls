@@ -44,6 +44,7 @@ test("promessa: teto no saldo, data, prazo, duplicidade, pedido em revisão", ()
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "PENDENTE" }] }).code, "PENDING_EXISTS");
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "QUEBRADA" }, { order_id: "o1", status: "QUEBRADA" }] }).code, "PROMISE_LIMIT");
   assert.equal(validatePromise({ ...base, order: { ...order, investigation: true }, amount: 100, dueDate: "2026-12-19" }).code, "ORDER_UNDER_REVIEW");
+  assert.equal(validatePromise({ ...base, order: { ...order, awaiting_settlement: true }, amount: 100, dueDate: "2026-12-19" }).code, "NOT_DUE");
 });
 
 test("vigia da fala: desconto, parcelamento, ameaça e 'registrei' sem sucesso", () => {

@@ -41,6 +41,20 @@ function getUnitsArray(units) {
   return (units?.unidades || []).map(u => ({ id: u.id || u.unidadeid, name: u.nome || u.nomefantasia || "", segmento: u.segmento || [] }))
     .filter(u => UUID_RE.test(String(u.id || "")));
 }
+function segmentOf(unit) {
+  const u = norm(unit);
+  if (/semi|joia/.test(u)) return "semijoias";
+  if (/enx/.test(u)) return "enxoval";
+  if (/ling|moda|vest/.test(u)) return "lingerie e roupas";
+  return "";
+}
+function displayFirst(n) {
+  const w = String(n || "").trim().toLowerCase();
+  return w ? w.charAt(0).toUpperCase() + w.slice(1) : "";
+}
+export function isCollectible(o) {
+  return !o.investigation && !o.responsibility && !o.needs_human_review && !o.awaiting_settlement && o.balance > 0;
+}
 function formatMoney(n) {
   return Number(n || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
@@ -93,10 +107,13 @@ export async function loadCustomerAccount(customer) {
            p.semanacobranca, p.anocobranca, p.datacobranca::text AS datacobranca,
            COALESCE(p.pedidoinvestigacao::text,'N') AS investigacao,
            COALESCE(p.pedidoresponsabilidade::text,'N') AS responsabilidade,
-           COALESCE(p.motivoresponsabilidade,'') AS motivoresponsabilidade
+           COALESCE(p.motivoresponsabilidade,'') AS motivoresponsabilidade,
+           p.datapedido::text AS datapedido,
+           split_part(COALESCE(f.nomecompleto,''), ' ', 1) AS vendedor
     FROM pedido p
     LEFT JOIN unidade u ON u.id = p.unidadeid
     LEFT JOIN praca pr ON pr.id = p.pracaid
+    LEFT JOIN funcionario f ON f.id = p.funcionarioid
     WHERE p.clienteid = ${sqlQ(customerId)}
       AND p.unidadeid IN (${inUnits})
       AND COALESCE(p.saldo::numeric,0) > 0
@@ -139,16 +156,24 @@ export async function loadCustomerAccount(customer) {
     week: o.semanacobranca, year: o.anocobranca, collection_date: o.datacobranca,
     investigation: isFlag(o.investigacao), responsibility: isFlag(o.responsabilidade),
     needs_human_review: String(o.status || "").toUpperCase() === "FECHADO",
-    responsibility_reason: o.motivoresponsabilidade || ""
+    // ABERTURA = mercadoria entregue e acerto ainda não feito pelo vendedor: NÃO é débito.
+    awaiting_settlement: String(o.status || "").toUpperCase() === "ABERTURA",
+    responsibility_reason: o.motivoresponsabilidade || "",
+    segment: segmentOf(o.unidade),
+    seller_first_name: displayFirst(o.vendedor),
+    delivered_on: String(o.datapedido || "").slice(0, 10)
   }));
   const investigationBalance = orders.filter(o => o.investigation).reduce((a,o)=>a+o.balance,0);
   const responsibilityBalance = orders.filter(o => !o.investigation && o.responsibility).reduce((a,o)=>a+o.balance,0);
-  const collectible = orders.filter(o => !o.investigation && !o.responsibility && !o.needs_human_review).reduce((a,o)=>a+o.balance,0);
+  const collectible = orders.filter(isCollectible).reduce((a,o)=>a+o.balance,0);
+  const awaiting = orders.filter(o => o.awaiting_settlement).reduce((a,o)=>a+o.balance,0);
   const summary = {
     customer_name: customer.name,
     total_collectible: Number(collectible.toFixed(2)),
     total_in_investigation: Number(investigationBalance.toFixed(2)),
     total_in_responsibility_review: Number(responsibilityBalance.toFixed(2)),
+    total_awaiting_settlement: Number(awaiting.toFixed(2)),
+    note: "Pedidos com awaiting_settlement=true ainda esperam o acerto do vendedor: não são débito e não se cobra. Cobrável é só total_collectible.",
     orders,
     recent_payments: paymentRows.map(p => ({
       order_code: p.pedido, amount: Number(p.valor || 0), form: p.forma,

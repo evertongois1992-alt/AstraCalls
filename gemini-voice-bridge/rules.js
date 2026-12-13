@@ -58,6 +58,9 @@ function daysBetween(fromYmd, toYmd) {
 // Validação da promessa. Retorna { ok } ou { ok:false, code, message }.
 export function validatePromise({ order, amount, dueDate, today, existingPromises = [], options }) {
   if (!order) return { ok: false, code: "ORDER_NOT_FOUND", message: "Pedido não encontrado. Não registre promessa." };
+  if (order.awaiting_settlement) {
+    return { ok: false, code: "NOT_DUE", message: "Este pedido ainda espera o acerto do vendedor; não é débito. Não registre promessa." };
+  }
   if (order.investigation || order.responsibility || order.needs_human_review) {
     return { ok: false, code: "ORDER_UNDER_REVIEW", message: "Este pedido está em investigação, responsabilidade ou fechado com saldo. Não registre promessa; ofereça passar ao gerente." };
   }

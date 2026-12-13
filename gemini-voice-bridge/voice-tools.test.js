@@ -14,7 +14,10 @@ mock.module(new URL("./mcp-client.js", import.meta.url).href, { namedExports: {
     calls.push({ name, args });
     const sql = String(args.sql || "");
     if (sql.includes("FROM contatocliente")) return { linhas: [{ clienteid: CLIENT, nome: "MARIA TESTE", cpf: "111.222.333-44", unidadeid: UNIT, unidade: "Polo Teste" }] };
-    if (sql.includes("FROM pedido p")) return { linhas: [{ pedidoid: ORDER, pedido: "PD-TESTE", unidadeid: UNIT, unidade: "Polo Teste", saldo: "180.00", status: "COBRADO", investigacao: "N", responsabilidade: "N" }] };
+    if (sql.includes("FROM pedido p")) return { linhas: [
+      { pedidoid: ORDER, pedido: "PD-TESTE", unidadeid: UNIT, unidade: "Polo Teste Enxoval", saldo: "180.00", status: "COBRADO", investigacao: "N", responsabilidade: "N", vendedor: "CARLOS", datapedido: "2026-09-01 00:00:00" },
+      { pedidoid: "44444444-4444-4444-4444-444444444444", pedido: "PD-ABERTO", unidadeid: UNIT, unidade: "Polo Teste Semijoias", saldo: "90.00", status: "ABERTURA", investigacao: "N", responsabilidade: "N", vendedor: "ANA", datapedido: "2026-11-20 00:00:00" }
+    ] };
     if (name === "sistema_api_previa") return { ok: true, codigo_de_confirmacao: "ABC" };
     if (name === "sistema_api_alterar") return { executado: true, resposta: { result: {} } };
     return { linhas: [] };
@@ -91,4 +94,19 @@ test("promessa desligada: recusa e manda passar ao gerente", async () => {
   assert.equal(o.promise_enabled, false);
   assert.equal(o.discount_allowed, false);
   process.env.PROMISES_ENABLED = "true";
+});
+
+test("nota esperando acerto do vendedor não é débito", async () => {
+  const st = outbound();
+  say(st, "Sou eu");
+  await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  const acc = await vt.executeVoiceFunction("get_customer_account", {}, st);
+  assert.equal(acc.total_collectible, 180);
+  assert.equal(acc.total_awaiting_settlement, 90);
+  const aberto = acc.orders.find(o => o.code === "PD-ABERTO");
+  assert.equal(aberto.awaiting_settlement, true);
+  assert.equal(aberto.segment, "semijoias");
+  assert.equal(acc.orders.find(o => o.code === "PD-TESTE").seller_first_name, "Carlos");
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande" }).format(new Date());
+  assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: aberto.ref, amount: 50, due_date: today }, st)).code, "NOT_DUE");
 });
