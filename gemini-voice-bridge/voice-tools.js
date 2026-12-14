@@ -141,6 +141,7 @@ export async function loadCustomerAccount(customer) {
            COALESCE(p.pedidoresponsabilidade::text,'N') AS responsabilidade,
            COALESCE(p.motivoresponsabilidade,'') AS motivoresponsabilidade,
            p.datapedido::text AS datapedido,
+           p.funcionarioid::text AS vendedorid,
            split_part(COALESCE(f.nomecompleto,''), ' ', 1) AS vendedor,
            EXISTS (SELECT 1 FROM protestopedido pt WHERE pt.pedidoid = p.id) AS emprotesto,
            EXISTS (SELECT 1 FROM pagamentopedido pg JOIN comprovantepraca cp ON cp.pagamentopedidoid = pg.id
@@ -195,19 +196,42 @@ export async function loadCustomerAccount(customer) {
     ORDER BY pp.datacadastro DESC
     LIMIT 200
   `;
-  const [ordersRes, paymentsRes, unitsRes, historyRes, promisesRes] = await Promise.all([
+  const occurrencesSql = `
+    SELECT o.id::text AS ocorrenciaid, o.pedidoid::text AS pedidoid,
+           COALESCE(p.pedidocodigointerno,'') AS pedido,
+           o.funcionarioidinfrator::text AS funcionarioidinfrator,
+           COALESCE(fi.nomecompleto,'') AS funcionarioenvolvido,
+           o.semanatrabalho, o.anotrabalho, COALESCE(o.descricao,'') AS descricao,
+           COALESCE(o.valor::numeric,0) AS valor, o.datacadastro::text AS data
+    FROM ocorrenciapedido o
+    LEFT JOIN pedido p ON p.id = o.pedidoid
+    LEFT JOIN funcionario fi ON fi.id = o.funcionarioidinfrator
+    WHERE o.unidadeid IN (${inUnits})
+      AND (
+        o.pedidoid IN (SELECT p2.id FROM pedido p2 WHERE p2.clienteid = ${sqlQ(customerId)} AND p2.unidadeid IN (${inUnits}))
+        OR o.funcionarioidinfrator IN (
+          SELECT DISTINCT p3.funcionarioid FROM pedido p3
+          WHERE p3.clienteid = ${sqlQ(customerId)} AND p3.unidadeid IN (${inUnits}) AND p3.funcionarioid IS NOT NULL
+        )
+      )
+    ORDER BY o.datacadastro DESC
+    LIMIT 50
+  `;
+  const [ordersRes, paymentsRes, unitsRes, historyRes, promisesRes, occurrencesRes] = await Promise.all([
     settle(sqlRowsChecked(ordersSql, 100)), settle(sqlRows(paymentsSql, 30)),
     settle(sqlRows(`SELECT id::text AS unidadeid, nomefantasia AS unidade, COALESCE(enviodepromessawhatsapp::text,'N') AS enviodepromessawhatsapp FROM unidade WHERE id IN (${inUnits})`, 50)),
-    settle(sqlRows(historySql, 1)), settle(sqlRowsChecked(promisesSql, 200))
+    settle(sqlRows(historySql, 1)), settle(sqlRowsChecked(promisesSql, 200)),
+    settle(sqlRowsChecked(occurrencesSql, 50))
   ]);
   const statusOf = r => !r.ok ? "failed" : (r.value?.truncated ? "incomplete" : "ok");
   const data_status = {
     orders: statusOf(ordersRes),
     promises: statusOf(promisesRes),
     payments: paymentsRes.ok ? "ok" : "failed",
-    history: historyRes.ok ? "ok" : "failed"
+    history: historyRes.ok ? "ok" : "failed",
+    occurrences: !occurrencesRes.ok ? "failed" : (occurrencesRes.value?.truncated ? "incomplete" : "ok")
   };
-  for (const [k, r] of Object.entries({ orders: ordersRes, promises: promisesRes, payments: paymentsRes, history: historyRes, units: unitsRes })) {
+  for (const [k, r] of Object.entries({ orders: ordersRes, promises: promisesRes, payments: paymentsRes, history: historyRes, occurrences: occurrencesRes, units: unitsRes })) {
     if (!r.ok) console.warn("Consulta da conta falhou:", k, String(r.error?.message || r.error).slice(0, 200));
   }
   return buildAccountSummary({
@@ -216,13 +240,14 @@ export async function loadCustomerAccount(customer) {
     paymentRows: paymentsRes.ok ? paymentsRes.value : [],
     unitRows: unitsRes.ok ? unitsRes.value : [],
     historyRows: historyRes.ok ? historyRes.value : [],
-    promiseRawRows: promisesRes.ok ? promisesRes.value.rows : []
+    promiseRawRows: promisesRes.ok ? promisesRes.value.rows : [],
+    occurrenceRows: occurrencesRes.ok ? occurrencesRes.value.rows : []
   });
 }
 
 // Monta a conta a partir das linhas cruas. O modo de teste usa este mesmo caminho,
 // para que o cenário simulado passe pelas mesmas regras de uma cliente real.
-export function buildAccountSummary({ customer, data_status, today, orderRows, paymentRows, unitRows, historyRows, promiseRawRows }) {
+export function buildAccountSummary({ customer, data_status, today, orderRows, paymentRows, unitRows, historyRows, promiseRawRows, occurrenceRows = [] }) {
   const promiseRows = promiseRawRows.map(p => ({
     promise_id: p.promessaid, order_id: p.pedidoid, order_code: p.pedido,
     amount: Number(p.valor || 0), due_date: String(p.dataprometida || "").slice(0, 10),
@@ -231,6 +256,7 @@ export function buildAccountSummary({ customer, data_status, today, orderRows, p
   const orders = orderRows.map((o, i) => ({
     ref: "P" + (i + 1), id: o.pedidoid, code: o.pedido || "Pedido sem código",
     unit_id: o.unidadeid, unit: o.unidade, plaza: o.praca,
+    seller_id: o.vendedorid || null,
     status: o.status, balance: Number(o.saldo || 0),
     week: o.semanacobranca, year: o.anocobranca, collection_date: o.datacobranca,
     settlement_date: String(o.datacobranca || "").slice(0, 10),
@@ -268,6 +294,12 @@ export function buildAccountSummary({ customer, data_status, today, orderRows, p
     note: "Pedidos com awaiting_settlement=true ainda esperam o acerto do vendedor: não são débito e não se cobra. Cobrável é só total_collectible.",
     upcoming_settlements: orders.filter(o => o.awaiting_settlement).map(o => ({ order_ref: o.ref, segment: o.segment, seller_first_name: o.seller_first_name, settlement_date: o.settlement_date })),
     history: data_status.history === "ok" ? summarizeHistory(historyRows[0]) : null,
+    seller_occurrences: data_status.occurrences === "ok" ? occurrenceRows.map(o => ({
+      date: o.data, week: o.semanatrabalho, year: o.anotrabalho,
+      order_code: o.pedido || null, employee_name: o.funcionarioenvolvido || "",
+      employee_mentioned: Boolean(o.funcionarioidinfrator),
+      description: String(o.descricao || "").slice(0, 500), amount: Number(o.valor || 0)
+    })) : null,
     orders,
     recent_payments: paymentRows.map(p => ({
       order_code: p.pedido, amount: Number(p.valor || 0), form: p.forma,
@@ -295,6 +327,7 @@ function dataWarnings(st) {
   if (st.promises !== "ok") w.push("As promessas de pagamento não vieram. Não diga que ela não tem promessa e não registre promessa nova.");
   if (st.payments !== "ok") w.push("Os pagamentos recentes não vieram. Não diga que ela não pagou; se disser que pagou, siga o fluxo de 'já paguei' e ofereça conferência.");
   if (st.history !== "ok") w.push("O histórico não veio. Não comente o histórico dela.");
+  if (st.occurrences !== "ok") w.push("As ocorrências operacionais relacionadas aos pedidos/vendedores não vieram completas. Não afirme que não existem ocorrências.");
   return w;
 }
 
@@ -309,13 +342,7 @@ export function getVoiceFunctionDeclarations() {
     {
       name: "confirm_called_person",
       description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apenas se apresente como assistente virtual do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema confere a fala e, se confirmar, já devolve a conta. Não peça CPF nesta ligação.",
-      behavior: "NON_BLOCKING",
-      parameters: { type: "OBJECT", properties: {}, required: [] }
-    },
-    {
-      name: "get_allowed_payment_options",
-      description: "Diz o que a empresa autoriza hoje para regularizar: promessa com Pix, valor parcial, prazo máximo. Desconto e parcelamento nunca são autorizados. Use antes de propor qualquer condição.",
-      behavior: "NON_BLOCKING",
+      behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
     {
@@ -330,7 +357,7 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "get_customer_account",
-      description: "Depois da identidade confirmada, consulta em tempo real pedidos, saldos, pagamentos recentes, promessas e sinalizações. O saldo correto é a soma dos saldos positivos dos pedidos, separado por unidade e por pedidos em investigação/responsabilidade.",
+      description: "Depois da identidade confirmada, disponibiliza o contexto preparado da conta: pedidos, saldos, pagamentos recentes, promessas, histórico e ocorrências operacionais relacionadas aos pedidos e vendedores. O saldo correto é a soma dos saldos positivos dos pedidos, separado por unidade e por pedidos em investigação/responsabilidade.",
       behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
@@ -398,6 +425,11 @@ async function accountFor(customer, callState) {
 // Uma única consulta por chamada e cadastro, inclusive se o modelo chamar
 // novamente antes da primeira terminar ou se a consulta falhar.
 async function checkedAccount(customer, callState) {
+  if (callState.preloadedAccount && callState.preloadedAccountCustomerId === customer.id
+      && Date.now() <= Number(callState.preloadedAccountExpiresAt || 0)) {
+    callState.accountSummary = callState.preloadedAccount?.data_status?.orders === "ok" ? callState.preloadedAccount : null;
+    return callState.accountSummary;
+  }
   if (callState.accountLookup?.customer !== customer) {
     callState.accountLookup = {
       customer,
