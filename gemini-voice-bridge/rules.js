@@ -18,9 +18,9 @@ export function affirmative(text) {
 // "Estou falando com a Maria?" -> resposta que confirma ser a pessoa.
 export function identityAffirmative(text) {
   // "Alô? Sou eu" -> "sou eu"
-  const t = norm(text).replace(/^((alo|oi|ola|opa|bom dia|boa tarde|boa noite|pronto)\s*)+/, "").trim();
+  const t = norm(text).replace(/^(?:(?:alo|oi|ola|opa|bom dia|boa tarde|boa noite|pronto|tudo bem)\b\s*)+/, "").trim();
   if (!t || NEGATION.test(t) || /\b(nao e|nao sou|nao esta|nao ta|quem fala|quem e)\b/.test(t)) return false;
-  return /^(sim|sou|sou eu|e ela|e ele|e eu|ela mesma|ele mesmo|eu mesma|eu mesmo|isso|e sim|pois nao|falando|e a propria|e o proprio|aham|uhum|oi sou)(\b|$)/.test(t)
+  return /^(?:(?:ta\s+)+sim)(?:\s+mesmo)?$/.test(t) || /^(sim|sou|sou eu|e ela|e ele|e eu|ela mesma|ele mesmo|eu mesma|eu mesmo|isso|e sim|pois nao|falando|e a propria|e o proprio|aham|uhum|oi sou)(\b|$)/.test(t)
     || /\b(sou eu|sou ela|sou ele|ela mesma|ele mesmo|eu mesma|eu mesmo|e ela mesma|e ele mesmo|pode falar)\b/.test(t);
 }
 
@@ -156,7 +156,11 @@ function recentModelSpeech(callState, now) {
   return callState.modelSpoken.map(x => x.text).join(" ") + " " + (callState.modelTurnText || "");
 }
 export function appendUserTranscript(callState, piece, now = Date.now()) {
-  if (callState.lastSpeaker !== "user") { callState.userTurnText = ""; callState.userTurnEcho = false; }
+  if (callState.lastSpeaker !== "user") {
+    callState.userTurn = (callState.userTurn || 0) + 1;
+    callState.userTurnText = "";
+    callState.userTurnEcho = false;
+  }
   callState.userTurnText = ((callState.userTurnText || "") + piece).replace(/\s+/g, " ").trimStart();
   callState.lastSpeaker = "user";
   if (isLikelyEcho(callState.userTurnText, recentModelSpeech(callState, now))) {
