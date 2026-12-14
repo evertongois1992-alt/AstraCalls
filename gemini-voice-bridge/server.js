@@ -7,7 +7,8 @@ import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
 import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
-import { appendUserTranscript, appendModelTranscript, checkModelSpeech } from "./rules.js";
+import { appendUserTranscript, appendModelTranscript, checkModelSpeech, allowedPaymentOptions } from "./rules.js";
+import { pcmLooksLikeSpeech, expectsCustomerReply, silenceNudgeInstruction } from "./conversation-control.js";
 import { createCapacity } from "./capacity.js";
 import { parseTestPhones, isTestPhone, maskPhone, listScenarios, planTestOutbound } from "./test-mode.js";
 
@@ -31,6 +32,12 @@ const NON_BLOCKING_TOOLS = new Set(getVoiceFunctionDeclarations().filter(d => d.
 const COLLECTION_CONTEXT = await readFile(new URL("./cobranca-context.md", import.meta.url), "utf8");
 // Personalidade e jeito de conversar (agente-prompt.md). SYSTEM_INSTRUCTION no Coolify substitui, se existir.
 const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prompt.md", import.meta.url), "utf8");
+const PAYMENT_OPTIONS = allowedPaymentOptions(process.env);
+const thinkingLevel = String(process.env.GEMINI_THINKING_LEVEL || "minimal").toLowerCase();
+const GEMINI_THINKING_LEVEL = ["minimal", "low", "medium", "high"].includes(thinkingLevel) ? thinkingLevel : "minimal";
+const SILENCE_NUDGE_FIRST_MS = Math.max(800, Math.min(2000, Number(process.env.SILENCE_NUDGE_FIRST_MS || 1200)));
+const SILENCE_NUDGE_SECOND_MS = Math.max(1500, Math.min(3500, Number(process.env.SILENCE_NUDGE_SECOND_MS || 2200)));
+const VOICE_ACTIVITY_RMS_THRESHOLD = Math.max(60, Math.min(1200, Number(process.env.VOICE_ACTIVITY_RMS_THRESHOLD || 150)));
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 // Até MAX_CONCURRENT_CALLS ligações ao mesmo tempo (padrão 5). O AstraCalls aceita até
 // WACALLS_MAX_CALLS por sessão (padrão 8); a conta do Gemini também tem limite de sessões ao vivo.
@@ -101,6 +108,34 @@ async function sendWhatsAppText(phone, text) {
     method: "POST",
     body: JSON.stringify({ to: digits(phone), text })
   });
+}
+function clearSilenceNudge(callState, resetCount = false) {
+  if (callState?.silenceNudgeTimer) clearTimeout(callState.silenceNudgeTimer);
+  if (callState) callState.silenceNudgeTimer = null;
+  if (resetCount && callState) callState.silenceNudges = 0;
+}
+function scheduleSilenceNudge(callId, gemini, callState, delayMs) {
+  if (callState.silenceNudgeTimer || callState.outcome || callState.hangupScheduled) return;
+  callState.silenceNudgeTimer = setTimeout(() => {
+    callState.silenceNudgeTimer = null;
+    const state = active.get(callId);
+    if (!state || state.closed || callState.outcome || callState.hangupScheduled) return;
+    const lastActivity = Math.max(callState.lastUserVoiceAt || 0, callState.lastUserUtteranceAt || 0);
+    if (Date.now() - lastActivity < 900) {
+      scheduleSilenceNudge(callId, gemini, callState, 500);
+      return;
+    }
+    const number = (callState.silenceNudges || 0) + 1;
+    if (number > 2) return;
+    callState.silenceNudges = number;
+    callState.modelTurnNeedsReply = false;
+    try {
+      gemini.sendRealtimeInput({ text: silenceNudgeInstruction(number) });
+      console.log("Retomada automática após silêncio:", number, "chamada", callId);
+    } catch (err) {
+      console.warn("Falha ao retomar conversa após silêncio:", String(err.message || err).slice(0, 180));
+    }
+  }, delayMs).unref();
 }
 // Desliga a chamada depois que a despedida terminou de tocar (fila de áudio vazia por ~1s).
 function scheduleHangup(callId, reason) {
@@ -199,17 +234,28 @@ async function runCall(callId, meta = {}) {
     lastUserUtterance: "",
     lastUserUtteranceAt: 0,
     pendingPromise: null,
-    pendingEscalation: null
+    pendingEscalation: null,
+    preloadedAccount: target?.preparedAccount || null,
+    preloadedAccountCustomerId: target?.id || null,
+    preloadedAccountExpiresAt: target?.preparedAt ? target.preparedAt + 10 * 60 * 1000 : 0,
+    silenceNudgeTimer: null,
+    silenceNudges: 0,
+    modelTurnCompleteAt: 0,
+    modelTurnNeedsReply: false,
+    currentModelResponse: "",
+    lastAssistantPlaybackAt: 0,
+    lastUserVoiceAt: 0
   };
   let astra;
   let timer;
   let gemini;
-  const connected = await mcpConnected();
+  const connected = meta.mcpConnected === true ? true : await mcpConnected();
   gemini = await ai.live.connect({
     model: GEMINI_MODEL,
     config: {
       responseModalities: ["AUDIO"],
-      systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target }),
+      thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL },
+      systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target, paymentOptions: PAYMENT_OPTIONS }),
       tools: [{ functionDeclarations: getVoiceFunctionDeclarations() }],
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } } },
       inputAudioTranscription: {},
@@ -222,18 +268,28 @@ async function runCall(callId, meta = {}) {
           if (callState.test && callState.lastSpeaker === "model" && callState.modelTurnText) console.log("[TESTE] IA:", callState.modelTurnText);
           const echoBefore = callState.echoCount || 0;
           appendUserTranscript(callState, message.serverContent.inputTranscription.text);
+          if (!callState.userTurnEcho) {
+            clearSilenceNudge(callState, true);
+            callState.lastUserVoiceAt = Date.now();
+          }
           if ((callState.echoCount || 0) > echoBefore) console.warn("Eco provável descartado (a voz da IA voltou pela linha), chamada", callId);
         }
         if (message.serverContent?.outputTranscription?.text) {
           if (callState.test && callState.lastSpeaker === "user" && callState.userTurnText) console.log("[TESTE] Pessoa" + (callState.userTurnEcho ? " (eco)" : "") + ":", callState.userTurnText);
           // Vigia do que a IA falou: desconto, parcelamento, ameaça ou "registrei" sem sucesso do sistema.
           const said = appendModelTranscript(callState, message.serverContent.outputTranscription.text);
+          callState.currentModelResponse = (callState.currentModelResponse || "") + message.serverContent.outputTranscription.text;
           for (const v of checkModelSpeech(said, callState)) {
             console.warn("Regra de fala acionada:", v.id, "chamada", callId);
             try { gemini.sendRealtimeInput({ text: v.correction }); } catch {}
           }
         }
-        if (message.serverContent?.interrupted) playout.interrupt();
+        if (message.serverContent?.interrupted) {
+          clearSilenceNudge(callState, true);
+          callState.modelTurnCompleteAt = 0;
+          callState.modelTurnNeedsReply = false;
+          playout.interrupt();
+        }
         const parts = message.serverContent?.modelTurn?.parts || [];
         for (const part of parts) {
           const data = part.inlineData?.data;
@@ -242,8 +298,14 @@ async function runCall(callId, meta = {}) {
             callState.lastAudioAt = Date.now();
           }
         }
-        if (message.serverContent?.turnComplete || message.serverContent?.generationComplete) playout.finish();
+        if (message.serverContent?.turnComplete || message.serverContent?.generationComplete) {
+          callState.modelTurnNeedsReply = expectsCustomerReply(callState.currentModelResponse || callState.modelTurnText);
+          callState.currentModelResponse = "";
+          callState.modelTurnCompleteAt = Date.now();
+          playout.finish();
+        }
         const calls = message.toolCall?.functionCalls || [];
+        if (calls.length) clearSilenceNudge(callState);
         for (const fc of calls) void dispatchToolCall(callId, gemini, callState, fc);
       },
       onerror: (err) => console.error("Gemini Live:", err.message || err),
@@ -263,13 +325,26 @@ async function runCall(callId, meta = {}) {
     timer = setInterval(() => {
       if (astra.readyState !== WebSocket.OPEN || astra.bufferedAmount > 1920) return;
       const frame = playout.nextFrame();
-      if (frame) astra.send(frame, { binary: true });
+      if (frame) {
+        astra.send(frame, { binary: true });
+        callState.lastAssistantPlaybackAt = Date.now();
+      } else if (callState.modelTurnCompleteAt && playout.finished && playout.queue.length === 0) {
+        callState.modelTurnCompleteAt = 0;
+        if (callState.silenceNudges === 1) scheduleSilenceNudge(callId, gemini, callState, SILENCE_NUDGE_SECOND_MS);
+        else if (callState.silenceNudges === 0 && callState.modelTurnNeedsReply) scheduleSilenceNudge(callId, gemini, callState, SILENCE_NUDGE_FIRST_MS);
+      }
     }, FRAME_MS);
     gemini.sendRealtimeInput({ text: buildOpening({ meta: callState.meta, target }) });
   });
   astra.on("message", (data, isBinary) => {
     if (isBinary) {
-      gemini.sendRealtimeInput({ audio: { data: Buffer.from(data).toString("base64"), mimeType: "audio/pcm;rate=16000" } });
+      const audio = Buffer.from(data);
+      if (Date.now() - (callState.lastAssistantPlaybackAt || 0) > 300
+          && pcmLooksLikeSpeech(audio, VOICE_ACTIVITY_RMS_THRESHOLD)) {
+        clearSilenceNudge(callState, true);
+        callState.lastUserVoiceAt = Date.now();
+      }
+      gemini.sendRealtimeInput({ audio: { data: audio.toString("base64"), mimeType: "audio/pcm;rate=16000" } });
     } else {
       try {
         const event = JSON.parse(data.toString());
@@ -289,6 +364,8 @@ function closeCall(id) {
   s.stopPlayout();
   console.log("PCM playout stats:", JSON.stringify(s.playout.stats));
   const cs = s.callState;
+  cs.closed = true;
+  clearSilenceNudge(cs);
   clearTimeout(cs.identityDeadline);
   if (cs.test) {
     if (cs.lastSpeaker === "model" && cs.modelTurnText) console.log("[TESTE] IA:", cs.modelTurnText);
@@ -344,11 +421,10 @@ async function lookupOutboundTarget(phone) {
   const found = await findCustomersByPhone(number);
   if (!found.ok) throw new Error(found.code === "NO_UNIT_SCOPE" ? "Seu usuário não tem unidade autorizada para consulta." : "Telefone inválido.");
   if (!found.candidates.length) throw new Error("Esse telefone não está no cadastro de nenhum cliente das suas unidades. Não vou ligar.");
-  const candidates = [];
-  for (const c of found.candidates.slice(0, 5)) {
+  const candidates = await Promise.all(found.candidates.slice(0, 5).map(async c => {
     const account = await loadCustomerAccount(c);
-    candidates.push({ ...c, account: summarizeForOperator(account) });
-  }
+    return { ...c, account: summarizeForOperator(account) };
+  }));
   outboundLookups.set(number, { at: Date.now(), candidates });
   return {
     ok: true,
@@ -373,6 +449,8 @@ async function startOutboundCall(phone, candidateRef) {
     throw new Error("Conferi de novo antes de ligar. " + fresh.eligibility.reason);
   }
   target.account = summarizeForOperator(fresh);
+  target.preparedAccount = fresh;
+  target.preparedAt = Date.now();
   if (phoneBusy(number)) throw new Error("Já existe uma ligação em andamento para esse número.");
   if (!hasFreeSlot()) throw new Error("Já há " + MAX_CONCURRENT_CALLS + " ligações em andamento. Espere uma terminar.");
   let callId;
@@ -388,7 +466,8 @@ async function startOutboundCall(phone, candidateRef) {
     outboundLookups.delete(number);
     pendingOutbound.set(callId, {
       direction: "outbound", phone: number,
-      target: { id: target.id, ref: target.ref, name: target.name, cpf: target.cpf, units: target.units, openOrders: target.account.collectible_orders, sharedPhone: lookup.candidates.length > 1 }
+      target: { id: target.id, ref: target.ref, name: target.name, cpf: target.cpf, units: target.units, openOrders: target.account.collectible_orders, sharedPhone: lookup.candidates.length > 1, preparedAccount: target.preparedAccount, preparedAt: target.preparedAt },
+      mcpConnected: true
     });
     // Se ninguém atender e o AstraCalls não avisar o fim, libera a vaga depois de 90 s.
     const id = callId;
