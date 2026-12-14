@@ -22,7 +22,13 @@ export function isTestPhone(phone, list) {
 }
 
 export function maskPhone(p) {
-  const d = onlyDigits(p);
+  let d = onlyDigits(p);
+  // Telefones brasileiros podem chegar em E.164 (55 + DDD + número) ou sem DDI.
+  // Remova o DDI antes de extrair o DDD; números fixos com 8 dígitos também são válidos.
+  if (d.startsWith("55") && (d.length === 12 || d.length === 13)) d = d.slice(2);
+  if (d.length === 10 || d.length === 11) {
+    return "(" + d.slice(0, 2) + ") *****-" + d.slice(-4);
+  }
   return d.length < 6 ? "***" : "(" + d.slice(-11, -9) + ") *****-" + d.slice(-4);
 }
 
