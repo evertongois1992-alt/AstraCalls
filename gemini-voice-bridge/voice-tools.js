@@ -684,10 +684,10 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (Number.isFinite(Number(args.payment_amount)) && Number(args.payment_amount) > 0) state.paymentAmount = Number(args.payment_amount);
       if (Number.isFinite(Number(args.pix_amount)) && Number(args.pix_amount) > 0) state.pixAmount = Number(args.pix_amount);
       if (Number.isFinite(Number(args.cash_amount)) && Number(args.cash_amount) > 0) state.cashAmount = Number(args.cash_amount);
-      if (args.payment_date) state.paymentDate = String(args.payment_date).replace(/[\\r\\n]+/g, " ").slice(0, 80);
-      if (args.payment_recipient) state.paymentRecipient = String(args.payment_recipient).replace(/[\\r\\n]+/g, " ").slice(0, 120);
+      if (args.payment_date) state.paymentDate = String(args.payment_date).replace(/[\r\n]+/g, " ").slice(0, 80);
+      if (args.payment_recipient) state.paymentRecipient = String(args.payment_recipient).replace(/[\r\n]+/g, " ").slice(0, 120);
       if (args.proof_status) state.proofStatus = String(args.proof_status).toUpperCase();
-      if (args.details) state.details = String(args.details).replace(/[\\r\\n]+/g, " ").slice(0, 300);
+      if (args.details) state.details = String(args.details).replace(/[\r\n]+/g, " ").slice(0, 300);
       if (args.client_refused === true) {
         state.clientRefused = true;
         for (const field of ["pagamento_registrado", "escopo", "forma", "valor", "divisao", "data", "recebedor", "comprovante"]) unknown.add(field);
@@ -815,7 +815,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const managers = asArray(unwrapApi(managerResult)?.result);
       const ids = managers.map(x => x.id).filter(id => UUID_RE.test(String(id || "")));
       if (!ids.length) return { ok: false, message: "Não encontrei gerente autorizado para esta cliente/unidade. Encaminhe manualmente." };
-      const cleanProposalText = (value, max = 80) => String(value ?? "").replace(/[\\r\\n]+/g, " ").trim().slice(0, max);
+      const cleanProposalText = (value, max = 80) => String(value ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, max);
       const proposalLines = [];
       const proposalMoney = (label, value) => {
         const n = Number(value);
