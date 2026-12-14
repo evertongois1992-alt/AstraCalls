@@ -35,6 +35,7 @@ const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prom
 const PAYMENT_OPTIONS = allowedPaymentOptions(process.env);
 const thinkingLevel = String(process.env.GEMINI_THINKING_LEVEL || "minimal").toLowerCase();
 const GEMINI_THINKING_LEVEL = ["minimal", "low", "medium", "high"].includes(thinkingLevel) ? thinkingLevel : "minimal";
+const GEMINI_THINKING_CONFIG = GEMINI_MODEL.includes("gemini-4-live") ? { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } } : {};
 const SILENCE_NUDGE_FIRST_MS = Math.max(800, Math.min(2000, Number(process.env.SILENCE_NUDGE_FIRST_MS || 1200)));
 const SILENCE_NUDGE_SECOND_MS = Math.max(1500, Math.min(3500, Number(process.env.SILENCE_NUDGE_SECOND_MS || 2200)));
 const VOICE_ACTIVITY_RMS_THRESHOLD = Math.max(60, Math.min(1200, Number(process.env.VOICE_ACTIVITY_RMS_THRESHOLD || 150)));
@@ -119,6 +120,7 @@ function markUserActivity(callState) {
   callState.modelTurnCompleteAt = 0;
   callState.modelTurnNeedsReply = false;
   callState.lastUserVoiceAt = Date.now();
+  callState.firstResponseAudioLogged = false;
 }
 function scheduleSilenceNudge(callId, gemini, callState, delayMs) {
   if (callState.silenceNudgeTimer || callState.outcome || active.get(callId)?.hangupScheduled) return;
@@ -190,7 +192,9 @@ async function dispatchToolCall(callId, gemini, callState, fc) {
       scheduleHangup(callId, outcome);
       return;
     }
+    const toolStartedAt = Date.now();
     const result = await executeVoiceFunction(fc.name, args, callState, { sendWhatsAppText });
+    console.log("[LATENCIA] ferramenta", fc.name, Date.now() - toolStartedAt, "ms; chamada", callId);
     if (active.get(callId)?.hangupScheduled || active.get(callId)?.callState !== callState) return;
     const { finish_call: terminalOutcome, ...response } = result;
     const duplicateLookup = response.code === "IDENTITY_REQUIRED"
@@ -251,7 +255,8 @@ async function runCall(callId, meta = {}) {
     modelTurnNeedsReply: false,
     currentModelResponse: "",
     lastAssistantPlaybackAt: 0,
-    lastUserVoiceAt: 0
+    lastUserVoiceAt: 0,
+    firstResponseAudioLogged: false
   };
   let astra;
   let timer;
@@ -262,7 +267,7 @@ async function runCall(callId, meta = {}) {
     model: GEMINI_MODEL,
     config: {
       responseModalities: ["AUDIO"],
-      thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL },
+      ...GEMINI_THINKING_CONFIG,
       systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target, paymentOptions: PAYMENT_OPTIONS }),
       tools: [{ functionDeclarations: getVoiceFunctionDeclarations() }],
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } } },
@@ -286,6 +291,7 @@ async function runCall(callId, meta = {}) {
           // Vigia do que a IA falou: desconto, parcelamento, ameaça ou "registrei" sem sucesso do sistema.
           const said = appendModelTranscript(callState, message.serverContent.outputTranscription.text);
           callState.currentModelResponse = (callState.currentModelResponse || "") + message.serverContent.outputTranscription.text;
+          if (callState.modelTurnCompleteAt) callState.modelTurnNeedsReply = expectsCustomerReply(callState.currentModelResponse);
           for (const v of checkModelSpeech(said, callState)) {
             console.warn("Regra de fala acionada:", v.id, "chamada", callId);
             try { gemini.sendRealtimeInput({ text: v.correction }); } catch {}
@@ -303,10 +309,14 @@ async function runCall(callId, meta = {}) {
           if (data && (!part.inlineData.mimeType || part.inlineData.mimeType.startsWith("audio/pcm"))) {
             playout.push(Buffer.from(data, "base64"));
             callState.lastAudioAt = Date.now();
+            if (!callState.firstResponseAudioLogged && callState.lastUserUtteranceAt) {
+              console.log("[LATENCIA] primeira resposta de áudio após transcrição:", Date.now() - callState.lastUserUtteranceAt, "ms; chamada", callId);
+              callState.firstResponseAudioLogged = true;
+            }
           }
         }
         if (message.serverContent?.turnComplete || message.serverContent?.generationComplete) {
-          callState.modelTurnNeedsReply = expectsCustomerReply(callState.currentModelResponse || callState.modelTurnText);
+          callState.modelTurnNeedsReply = expectsCustomerReply(callState.currentModelResponse);
           callState.currentModelResponse = "";
           callState.modelTurnCompleteAt = Date.now();
           playout.finish();
