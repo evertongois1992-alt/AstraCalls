@@ -128,7 +128,15 @@ function scheduleHangup(callId, reason) {
     }
   }, 200);
 }
+function finishGuardedCall(callId, callState, outcome, code) {
+  const state = active.get(callId);
+  if (state?.callState !== callState || state.hangupScheduled) return;
+  callState.outcome = { outcome, reason: code, at: new Date().toISOString() };
+  console.log("Encerramento protegido:", callId, code);
+  scheduleHangup(callId, outcome);
+}
 async function dispatchToolCall(callId, gemini, callState, fc) {
+  if (active.get(callId)?.hangupScheduled || active.get(callId)?.callState !== callState) return;
   try {
     const args = typeof fc.args === "string" ? JSON.parse(fc.args) : (fc.args || {});
     if (fc.name === "end_call") {
@@ -141,12 +149,32 @@ async function dispatchToolCall(callId, gemini, callState, fc) {
       return;
     }
     const result = await executeVoiceFunction(fc.name, args, callState, { sendWhatsAppText });
-    console.log("Ferramenta de voz:", fc.name, "ok:", result?.ok !== false);
-    // Consultas sem bloqueio: a IA termina a frase que está falando e só depois usa o resultado,
-    // em vez de ficar em silêncio esperando (no teste das 18h24 não havia essas pausas).
-    const response = NON_BLOCKING_TOOLS.has(fc.name) ? { ...result, scheduling: "WHEN_IDLE" } : result;
-    gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response }] });
+    if (active.get(callId)?.hangupScheduled || active.get(callId)?.callState !== callState) return;
+    const { finish_call: terminalOutcome, ...response } = result;
+    const duplicateLookup = response.code === "IDENTITY_REQUIRED"
+      && fc.name === "get_customer_account" && !!callState.identityLookupDenied;
+    if (response.code === "IDENTITY_REQUIRED" && fc.name === "get_customer_account") callState.identityLookupDenied = true;
+    const silent = duplicateLookup || ["IDENTITY_WAIT_FOR_REPLY", "IDENTITY_ALREADY_VERIFIED"].includes(response.code);
+    if (!silent) console.log("Ferramenta de voz:", fc.name, "ok:", response.ok !== false,
+      "verified:", response.verified ?? "-", "code:", response.code || "-");
+    if (response.code === "IDENTITY_CLARIFY_ONCE" && !callState.identityDeadline) {
+      callState.identityDeadline = setTimeout(() => {
+        callState.identityDeadline = null;
+        if (callState.identityClarification && !callState.verifiedCustomer) {
+          finishGuardedCall(callId, callState, "identity_not_confirmed", "IDENTITY_REPLY_TIMEOUT");
+        }
+      }, 25000).unref();
+    }
+    // Campo da resposta da API, não parte do conteúdo que o modelo recebe.
+    const scheduling = NON_BLOCKING_TOOLS.has(fc.name) ? { scheduling: silent ? "SILENT" : "WHEN_IDLE" } : {};
+    try {
+      gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response, ...scheduling }] });
+    } finally {
+      if (terminalOutcome) finishGuardedCall(callId, callState, terminalOutcome, response.code);
+    }
   } catch (err) {
+    const state = active.get(callId);
+    if (state?.hangupScheduled || state?.callState !== callState) return;
     console.error("Falha na ferramenta de voz:", fc.name, String(err.message || err).slice(0, 250));
     gemini.sendToolResponse({ functionResponses: [{
       id: fc.id, name: fc.name,
@@ -261,6 +289,7 @@ function closeCall(id) {
   s.stopPlayout();
   console.log("PCM playout stats:", JSON.stringify(s.playout.stats));
   const cs = s.callState;
+  clearTimeout(cs.identityDeadline);
   if (cs.test) {
     if (cs.lastSpeaker === "model" && cs.modelTurnText) console.log("[TESTE] IA:", cs.modelTurnText);
     if (cs.lastSpeaker === "user" && cs.userTurnText) console.log("[TESTE] Pessoa" + (cs.userTurnEcho ? " (eco)" : "") + ":", cs.userTurnText);

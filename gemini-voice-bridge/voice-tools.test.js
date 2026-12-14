@@ -282,3 +282,73 @@ test("modo de teste: dois números de teste, cada um reconhecido e escolhido pel
   assert.equal(tm.planTestOutbound({ scenario: "nota_vencida", phones, phoneIndex: 1, today: "2026-12-14" }).phone, "5569999689392");
   assert.equal(tm.planTestOutbound({ scenario: "nota_vencida", phones, today: "2026-12-14" }).phone, "5522997549353");
 });
+
+test("regressão DDD 22: cumprimento e 'tá, tá sim' na mesma fala confirmam sem segunda consulta", async () => {
+  const st = outbound();
+  say(st, "Tudo bem.Tá, tá sim.");
+  const before = calls.length;
+  const result = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(result.verified, true);
+  assert.equal(result.account.total_collectible, 180);
+  const after = calls.length;
+  assert.ok(after > before);
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).verified, true);
+  }
+  assert.equal(calls.length, after);
+});
+
+test("ambiguidade: pede uma vez, ignora repetições da ferramenta e encerra na segunda resposta ambígua", async () => {
+  const st = outbound();
+  const before = calls.length;
+  say(st, "Tudo bem");
+  st.userTurn = 1;
+  let r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "IDENTITY_CLARIFY_ONCE");
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await vt.executeVoiceFunction("confirm_called_person", {}, st)).code, "IDENTITY_WAIT_FOR_REPLY");
+    assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "IDENTITY_REQUIRED");
+  }
+  assert.equal(calls.length, before);
+  st.userTurn = 2;
+  say(st, "Tudo bem");
+  r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.finish_call, "identity_not_confirmed");
+  assert.equal(r.verified, false);
+  assert.equal(st.verifiedCustomer, undefined);
+});
+
+test("eco não confirma; uma resposta nova e clara pode confirmar", async () => {
+  const st = outbound();
+  st.userTurn = 1;
+  st.userTurnEcho = true;
+  say(st, "Sou eu");
+  assert.equal((await vt.executeVoiceFunction("confirm_called_person", {}, st)).verified, false);
+  st.userTurn = 2;
+  st.userTurnEcho = false;
+  say(st, "Sou eu");
+  assert.equal((await vt.executeVoiceFunction("confirm_called_person", {}, st)).verified, true);
+});
+
+test("consulta indisponível: chamadas concorrentes compartilham uma consulta e não podem repetir após a falha", async () => {
+  fail.orders = true;
+  try {
+    const st = outbound();
+    say(st, "Sou eu");
+    const before = calls.length;
+    const results = await Promise.all([
+      vt.executeVoiceFunction("confirm_called_person", {}, st),
+      vt.executeVoiceFunction("confirm_called_person", {}, st),
+      vt.executeVoiceFunction("get_customer_account", {}, st),
+    ]);
+    assert.ok(results.every(r => r.ok === false && r.verified === true && r.code === "ACCOUNT_DATA_UNAVAILABLE" && r.finish_call === "other"));
+    const after = calls.length;
+    assert.equal(calls.slice(before, after).filter(x => String(x.args.sql).includes("FROM pedido p") && !String(x.args.sql).includes("total_pedidos")).length, 1);
+    for (let i = 0; i < 8; i++) {
+      assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "ACCOUNT_DATA_UNAVAILABLE");
+    }
+    assert.equal(calls.length, after);
+    assert.equal(st.accountSummary, null);
+  } finally { fail.orders = false; }
+});

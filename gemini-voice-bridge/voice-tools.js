@@ -284,7 +284,8 @@ export function buildAccountSummary({ customer, data_status, today, orderRows, p
 function accountUnavailable() {
   return {
     code: "ACCOUNT_DATA_UNAVAILABLE",
-    message: "O sistema não devolveu a conta inteira agora. Não fale valores, não diga que ela deve nem que não deve. Diga com naturalidade que o sistema não respondeu, ofereça retornar a ligação ou passar ao gerente, e registre o resultado."
+    finish_call: "other",
+    message: "Não consulte de novo nem mencione pedido ou valores. Avise uma única vez: 'Não consegui acessar o sistema agora. Obrigado pela atenção e até logo.' Não prometa retorno ou encaminhamento."
   };
 }
 
@@ -394,6 +395,20 @@ async function accountFor(customer, callState) {
   }
   return loadCustomerAccount(customer);
 }
+// Uma única consulta por chamada e cadastro, inclusive se o modelo chamar
+// novamente antes da primeira terminar ou se a consulta falhar.
+async function checkedAccount(customer, callState) {
+  if (callState.accountLookup?.customer !== customer) {
+    callState.accountLookup = {
+      customer,
+      pending: Promise.resolve().then(() => accountFor(customer, callState)).catch(() => null)
+    };
+  }
+  const summary = await callState.accountLookup.pending;
+  if (callState.verifiedCustomer !== customer) return null;
+  callState.accountSummary = summary?.data_status.orders === "ok" ? summary : null;
+  return callState.accountSummary;
+}
 function promisesOn(callState) {
   return callState.test ? Boolean(callState.test.promisesEnabled) : process.env.PROMISES_ENABLED === "true";
 }
@@ -408,7 +423,10 @@ async function systemExecute(callState, args) {
 }
 
 export async function executeVoiceFunction(name, args, callState, services = {}) {
-  if (!callState.test && !(await mcpConnected())) return { ok: false, code: "MCP_NOT_CONNECTED", message: "O acesso ao sistema ainda não foi autorizado. Não consulte nem revele valores; ofereça encaminhamento humano." };
+  if (!callState.test && !(await mcpConnected())) {
+    if (name === "get_customer_account" || name === "confirm_called_person") return { ok: false, ...accountUnavailable() };
+    return { ok: false, code: "MCP_NOT_CONNECTED", message: "O acesso ao sistema ainda não foi autorizado. Não consulte nem revele valores; ofereça encaminhamento humano." };
+  }
   switch (name) {
     case "find_customer_for_this_call": {
       // Ligação de saída: o cliente já foi escolhido antes de discar. Não procure de novo.
@@ -435,10 +453,28 @@ export async function executeVoiceFunction(name, args, callState, services = {})
     case "confirm_called_person": {
       const target = callState.target;
       if (!target) return { ok: false, message: "Só vale para ligação feita pelo Grupo Top. Na ligação recebida use verify_customer_identity." };
-      if (callState.verifiedCustomer) return { ok: true, verified: true, message: "Identidade já confirmada." };
-      // O código confere a fala real da pessoa (transcrição), não a palavra do modelo.
-      if (!identityAffirmative(callState.lastUserUtterance)) {
-        return { ok: true, verified: false, message: "Não ouvi a pessoa confirmar que é a cliente. Pergunte de novo com naturalidade se está falando com ela. Se não for, siga o caminho de terceiro." };
+      if (callState.verifiedCustomer) {
+        const account = await checkedAccount(callState.verifiedCustomer, callState);
+        if (!account) return { ok: false, verified: true, ...accountUnavailable() };
+        return { ok: true, verified: true, code: "IDENTITY_ALREADY_VERIFIED", message: "Identidade já confirmada. Não reinicie a apresentação nem consulte novamente." };
+      }
+      // Julga apenas fala da pessoa, nunca a confirmação alegada pelo modelo ou um eco.
+      if (callState.userTurnEcho || !identityAffirmative(callState.lastUserUtterance)) {
+        const turn = callState.userTurn ?? callState.lastUserUtteranceAt ?? 0;
+        const reply = norm(callState.lastUserUtterance);
+        if (!callState.userTurnEcho && /^(?:nao\b|ela nao\b|ele nao\b|numero errado\b|engano\b)/.test(reply)) {
+          callState.identityClarification = null;
+          return { ok: false, verified: false, code: "IDENTITY_REQUIRED", message: "A pessoa negou a identidade. Siga o caminho de terceiro, sem mencionar o motivo, pedido ou valores." };
+        }
+        const pending = callState.identityClarification;
+        if (!pending) {
+          callState.identityClarification = { turn };
+          return { ok: false, verified: false, code: "IDENTITY_CLARIFY_ONCE", message: "Pergunte uma única vez: 'Só pra confirmar, é você mesma?' Aguarde uma resposta nova. Não consulte a conta." };
+        }
+        if (pending.turn === turn || callState.userTurnEcho) {
+          return { ok: false, verified: false, code: "IDENTITY_WAIT_FOR_REPLY", message: "Aguarde a resposta da pessoa em silêncio. Não repita a pergunta nem consulte o sistema." };
+        }
+        return { ok: false, verified: false, code: "IDENTITY_UNCONFIRMED", finish_call: "identity_not_confirmed", message: "Não confirme nem tente novamente. Agradeça em uma frase e encerre, sem mencionar o motivo." };
       }
       callState.calledPersonConfirmed = true;
       if (outboundConfirmationNeedsCpf(target)) {
@@ -447,9 +483,9 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       callState.verifiedCustomer = { id: target.id, name: target.name, units: target.units };
       callState.verifiedHow = "confirmed_by_name";
       // Já devolve a conta para evitar uma segunda consulta (e mais uma pausa) na conversa.
-      const account = await accountFor(callState.verifiedCustomer, callState);
-      callState.accountSummary = account;
-      if (account.data_status.orders !== "ok") return { ok: true, verified: true, ...accountUnavailable() };
+      callState.identityClarification = null;
+      const account = await checkedAccount(callState.verifiedCustomer, callState);
+      if (!account) return { ok: false, verified: true, ...accountUnavailable() };
       return { ok: true, verified: true, account, message: "Identidade confirmada. Diga o motivo de forma natural, com base na conta abaixo. Não leia a lista: fale do que importa." };
     }
     case "get_allowed_payment_options": {
@@ -477,11 +513,10 @@ export async function executeVoiceFunction(name, args, callState, services = {})
     }
     case "get_customer_account": {
       const customer = callState.verifiedCustomer;
-      if (!customer) return { ok: false, code: "IDENTITY_REQUIRED", message: "Confirme a identidade antes de consultar valores." };
-      const summary = await accountFor(customer, callState);
-      callState.accountSummary = summary;
-      if (summary.data_status.orders !== "ok") return { ok: false, ...accountUnavailable() };
-      return summary;
+      if (!customer) return { ok: false, verified: false, code: "IDENTITY_REQUIRED", message: "Não consulte a conta sem verified:true. Aguarde a confirmação da pessoa." };
+      const summary = await checkedAccount(customer, callState);
+      if (!summary) return { ok: false, verified: true, ...accountUnavailable() };
+      return { ok: true, verified: true, ...summary };
     }
     case "get_order_detail": {
       if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
