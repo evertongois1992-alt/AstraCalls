@@ -54,3 +54,25 @@ export function planTestOutbound({ scenario, phoneIndex = 0, promisesEnabled = f
   const test = { scenario, promisesEnabled: Boolean(promisesEnabled) };
   return { phone, test, target: { ...customer, test } };
 }
+
+// Comando de disparo usado dentro do contêiner (tarefa do Coolify), sem expor nada para fora.
+// Exemplos: "promessa_vencida:1 nota_vencida:2", "receber nota_a_vencer", "promessa_vencida:1 --promessa".
+// Só aceita nomes de cenário e a POSIÇÃO do número de teste (1, 2...), nunca um telefone.
+export function parseTestCommand(argv, phoneCount) {
+  const args = argv.map(String).filter(Boolean);
+  const promisesEnabled = args.includes("--promessa");
+  const words = args.filter(a => a !== "--promessa");
+  const known = new Set(listScenarios().map(s => s.key));
+  if (!words.length) throw new Error("Diga o cenário. Ex.: promessa_vencida:1 nota_vencida:2");
+  if (words[0] === "receber") {
+    if (words.length !== 2 || !known.has(words[1])) throw new Error("Use: receber <cenário>");
+    return [{ kind: "inbound", scenario: words[1], promisesEnabled }];
+  }
+  return words.map(w => {
+    const [scenario, pos = "1"] = w.split(":");
+    if (!known.has(scenario)) throw new Error("Cenário desconhecido: " + scenario);
+    const n = Number(pos);
+    if (!Number.isInteger(n) || n < 1 || n > phoneCount) throw new Error("Número de teste " + pos + " não existe (há " + phoneCount + ").");
+    return { kind: "outbound", scenario, phoneIndex: n - 1, promisesEnabled };
+  });
+}
