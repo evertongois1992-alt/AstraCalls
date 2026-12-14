@@ -359,7 +359,12 @@ test("saída: contexto preparado antes da ligação evita nova consulta ao MCP a
     total_collectible: 180,
     orders: [{ id: ORDER, code: "PD-TESTE", balance: 180 }]
   };
-  const st = outbound({ preparedAccount, preparedAt: Date.now() });
+  const preparedAt = Date.now();
+  const st = outbound({ preparedAccount, preparedAt });
+  st.preloadedAccount = preparedAccount;
+  st.preloadedAccountCustomerId = CLIENT;
+  st.preloadedAccountExpiresAt = preparedAt + 10 * 60 * 1000;
+  st.mcpConnected = true;
   say(st, "Sou eu");
   const before = calls.length;
   const confirmed = await vt.executeVoiceFunction("confirm_called_person", {}, st);
