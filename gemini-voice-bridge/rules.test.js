@@ -46,6 +46,10 @@ test("promessa: teto no saldo, data, prazo, duplicidade, pedido em revisão", ()
   assert.equal(validatePromise({ ...base, order: { ...order, investigation: true }, amount: 100, dueDate: "2026-12-19" }).code, "ORDER_UNDER_REVIEW");
   assert.equal(validatePromise({ ...base, order: { ...order, awaiting_settlement: true }, amount: 100, dueDate: "2026-12-19" }).code, "NOT_DUE");
   assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "promise_active" }, amount: 100, dueDate: "2026-12-19" }).code, "PENDING_EXISTS");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "proof_pending" }, amount: 100, dueDate: "2026-12-19" }).code, "PROOF_PENDING");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "in_protest" }, amount: 100, dueDate: "2026-12-19" }).code, "ORDER_UNDER_REVIEW");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "settlement_overdue" }, amount: 100, dueDate: "2026-12-19" }).code, "NOT_DUE");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "collectible" }, amount: 100, dueDate: "2026-12-19" }).ok, true);
 });
 
 test("promessa: lista de promessas que falhou ou veio incompleta nunca vira 'sem promessa'", () => {

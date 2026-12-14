@@ -4,11 +4,14 @@
 
 export const ORDER_CLASS = Object.freeze({
   COLLECTIBLE: "collectible",                 // débito real, pode cobrar
-  AWAITING_SETTLEMENT: "awaiting_settlement", // ABERTURA: acerto do vendedor ainda não feito; não é débito
+  AWAITING_SETTLEMENT: "awaiting_settlement", // ABERTURA com data do acerto hoje ou adiante: ainda não é hora de cobrar
+  SETTLEMENT_OVERDUE: "settlement_overdue",   // ABERTURA com data do acerto já passada: o BagTop conta como dívida; ligar depende de decisão do dono
+  PROOF_PENDING: "proof_pending",             // comprovante de pagamento aguardando aprovação: não cobrar
+  IN_PROTEST: "in_protest",                   // pedido no protesto: a cliente não é cobrada em dois lugares
   PROMISE_ACTIVE: "promise_active",           // promessa pendente dentro do prazo; não cobrar antes da data
   UNDER_INVESTIGATION: "under_investigation", // pedido em investigação
   RESPONSIBILITY_REVIEW: "responsibility_review", // pedido em análise de responsabilidade
-  CLOSED_WITH_BALANCE: "closed_with_balance", // FECHADO com saldo: vai para o gerente
+  CLOSED_WITH_BALANCE: "closed_with_balance", // FECHADO: o BagTop só fecha com resíduo abaixo de R$ 1; não é dívida
   UNKNOWN_STATUS: "unknown_status"            // status que o código não conhece: não cobra, revisar
 });
 
@@ -28,8 +31,13 @@ export function classifyOrder(order, { promises = [], today }) {
   const status = String(order.status || "").toUpperCase();
   if (!(Number(order.balance) > 0)) return null; // sem saldo não entra na lista
   if (!KNOWN_STATUS.has(status)) return { class: ORDER_CLASS.UNKNOWN_STATUS };
-  if (status === "ABERTURA") return { class: ORDER_CLASS.AWAITING_SETTLEMENT };
   if (order.investigation) return { class: ORDER_CLASS.UNDER_INVESTIGATION };
+  if (order.proof_pending) return { class: ORDER_CLASS.PROOF_PENDING };
+  if (order.in_protest) return { class: ORDER_CLASS.IN_PROTEST };
+  if (status === "ABERTURA") {
+    const due = ymd(order.settlement_date);
+    return { class: due && due < today ? ORDER_CLASS.SETTLEMENT_OVERDUE : ORDER_CLASS.AWAITING_SETTLEMENT };
+  }
   if (order.responsibility) return { class: ORDER_CLASS.RESPONSIBILITY_REVIEW };
   if (status === "FECHADO") return { class: ORDER_CLASS.CLOSED_WITH_BALANCE };
   const active = activePromiseFor(order, promises, today);
@@ -60,9 +68,13 @@ export function decideEligibility(account) {
   if (!orders.length) return { can_call: false, decision: "nothing_open", counts, reason: "Esse cliente não tem saldo em aberto. Não vou ligar." };
   const parts = [];
   if (counts.promise_active) parts.push(counts.promise_active + " com promessa ainda no prazo");
+  if (counts.proof_pending) parts.push(counts.proof_pending + " com comprovante de pagamento esperando aprovação");
+  if (counts.in_protest) parts.push(counts.in_protest + " no protesto");
   if (counts.awaiting_settlement) parts.push(counts.awaiting_settlement + " esperando o acerto do vendedor (ainda não é débito)");
-  const manager = counts.under_investigation + counts.responsibility_review + counts.closed_with_balance;
-  if (manager) parts.push(manager + " em investigação, responsabilidade ou fechado com saldo (vai para o gerente)");
+  if (counts.settlement_overdue) parts.push(counts.settlement_overdue + " com acerto atrasado, sem acerto feito (ligação automática ainda não liberada para esse caso)");
+  const manager = counts.under_investigation + counts.responsibility_review;
+  if (manager) parts.push(manager + " em investigação ou responsabilidade (vai para o gerente)");
+  if (counts.closed_with_balance) parts.push(counts.closed_with_balance + " fechado com resíduo abaixo de R$ 1");
   if (counts.unknown_status) parts.push(counts.unknown_status + " com situação que eu não reconheço (precisa de revisão)");
   return {
     can_call: false, decision: "nothing_due", counts,

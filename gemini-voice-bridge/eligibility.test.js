@@ -49,5 +49,18 @@ test("decisão: liga só quando há débito real", () => {
   assert.equal(d.decision, "nothing_due");
   assert.match(d.reason, /promessa ainda no prazo/);
   assert.match(d.reason, /acerto do vendedor/);
-  assert.match(d.reason, /gerente/);
+  assert.match(d.reason, /resíduo abaixo de R\$ 1/);
+});
+
+test("o que o BagTop mostrou: comprovante aguardando, protesto e acerto atrasado", () => {
+  assert.equal(cls(ord({ proof_pending: true })), C.PROOF_PENDING);
+  assert.equal(cls(ord({ in_protest: true })), C.IN_PROTEST);
+  assert.equal(cls(ord({ status: "ABERTURA", settlement_date: "2026-12-20" })), C.AWAITING_SETTLEMENT);
+  assert.equal(cls(ord({ status: "ABERTURA", settlement_date: "2026-12-01" })), C.SETTLEMENT_OVERDUE);
+  assert.equal(cls(ord({ status: "ABERTURA" })), C.AWAITING_SETTLEMENT); // sem data: não presume atraso
+  const d = decideEligibility(account([{ eligibility: C.PROOF_PENDING }, { eligibility: C.SETTLEMENT_OVERDUE }, { eligibility: C.IN_PROTEST }]));
+  assert.equal(d.can_call, false);
+  assert.match(d.reason, /comprovante/);
+  assert.match(d.reason, /acerto atrasado/);
+  assert.match(d.reason, /protesto/);
 });

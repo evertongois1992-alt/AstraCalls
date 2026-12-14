@@ -88,6 +88,7 @@ export function isCollectible(o) {
 function formatMoney(n) {
   return Number(n || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
+function isTrue(v) { return v === true || v === "t" || v === "true" || v === 1; }
 function asArray(v) { return Array.isArray(v) ? v : []; }
 
 export async function findCustomersByPhone(rawPhone) {
@@ -139,7 +140,10 @@ export async function loadCustomerAccount(customer) {
            COALESCE(p.pedidoresponsabilidade::text,'N') AS responsabilidade,
            COALESCE(p.motivoresponsabilidade,'') AS motivoresponsabilidade,
            p.datapedido::text AS datapedido,
-           split_part(COALESCE(f.nomecompleto,''), ' ', 1) AS vendedor
+           split_part(COALESCE(f.nomecompleto,''), ' ', 1) AS vendedor,
+           EXISTS (SELECT 1 FROM protestopedido pt WHERE pt.pedidoid = p.id) AS emprotesto,
+           EXISTS (SELECT 1 FROM pagamentopedido pg JOIN comprovantepraca cp ON cp.pagamentopedidoid = pg.id
+                   WHERE pg.pedidoid = p.id AND cp.status::text = 'AGUARDANDO') AS comprovanteaguardando
     FROM pedido p
     LEFT JOIN unidade u ON u.id = p.unidadeid
     LEFT JOIN praca pr ON pr.id = p.pracaid
@@ -228,7 +232,9 @@ export async function loadCustomerAccount(customer) {
     responsibility_reason: o.motivoresponsabilidade || "",
     segment: segmentOf(o.unidade),
     seller_first_name: displayFirst(o.vendedor),
-    delivered_on: String(o.datapedido || "").slice(0, 10)
+    delivered_on: String(o.datapedido || "").slice(0, 10),
+    in_protest: isTrue(o.emprotesto),
+    proof_pending: isTrue(o.comprovanteaguardando)
   }));
   for (const o of orders) {
     const c = classifyOrder(o, { promises: data_status.promises === "ok" ? promiseRows : [], today });
