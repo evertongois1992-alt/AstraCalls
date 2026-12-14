@@ -455,7 +455,7 @@ async function systemExecute(callState, args) {
 }
 
 export async function executeVoiceFunction(name, args, callState, services = {}) {
-  if (!callState.test && !(await mcpConnected())) {
+  if (!callState.test && callState.mcpConnected !== true && !(await mcpConnected())) {
     if (name === "get_customer_account" || name === "confirm_called_person") return { ok: false, ...accountUnavailable() };
     return { ok: false, code: "MCP_NOT_CONNECTED", message: "O acesso ao sistema ainda não foi autorizado. Não consulte nem revele valores; ofereça encaminhamento humano." };
   }
