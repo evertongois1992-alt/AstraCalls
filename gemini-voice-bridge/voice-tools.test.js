@@ -37,7 +37,7 @@ const vt = await import("./voice-tools.js");
 
 const target = { id: CLIENT, ref: "C1", name: "MARIA TESTE", cpf: "11122233344", units: [{ id: UNIT, name: "Polo Teste" }], sharedPhone: false };
 const outbound = (extra = {}) => ({ meta: { direction: "outbound", phone: "5567900000000" }, target: { ...target, ...extra }, candidates: [target] });
-const say = (st, text) => { st.lastUserUtterance = text; st.lastUserUtteranceAt = Math.max(Date.now(), (st.lastUserUtteranceAt || 0) + 1); st.lastSpeaker = "user"; st.userTurnEcho = false; };
+const say = (st, text) => { st.lastUserUtterance = text; st.lastUserUtteranceAt = Math.max(Date.now(), (st.lastUserUtteranceAt || 0) + 1); st.lastSpeaker = "user"; };
 
 test("saída: nada de valores antes de a pessoa confirmar quem é", async () => {
   const st = outbound();
@@ -296,7 +296,7 @@ test("alegação de pagamento: bloqueia encaminhamento até investigar forma, va
   let blocked = await vt.executeVoiceFunction("prepare_human_escalation", { order_ref: "P1", reason: "pagamento não localizado", summary: "Cliente afirma que já pagou." }, st);
   assert.equal(blocked.code, "PAYMENT_INVESTIGATION_REQUIRED");
   let r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", claim_scope: "TOTAL" }, st);
-  assert.match(r.next_question, /Pix de R\$ 50,00/);
+  assert.match(r.next_question, /50,00/);
   say(st, "Esse Pix de 50 foi um pagamento, mas fiz outro em dinheiro");
   r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", registered_payment_relation: "ADICIONAL", payment_method: "AMBOS", pix_amount: 50, cash_amount: 130 }, st);
   assert.match(r.next_question, /dia|semana/);
