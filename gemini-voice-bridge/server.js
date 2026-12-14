@@ -141,7 +141,7 @@ async function dispatchToolCall(callId, gemini, callState, fc) {
       return;
     }
     const result = await executeVoiceFunction(fc.name, args, callState, { sendWhatsAppText });
-    console.log("Ferramenta de voz:", fc.name, "ok:", !!result.ok);
+    console.log("Ferramenta de voz:", fc.name, "ok:", result?.ok !== false);
     // Consultas sem bloqueio: a IA termina a frase que está falando e só depois usa o resultado,
     // em vez de ficar em silêncio esperando (no teste das 18h24 não havia essas pausas).
     const response = NON_BLOCKING_TOOLS.has(fc.name) ? { ...result, scheduling: "WHEN_IDLE" } : result;
@@ -191,9 +191,13 @@ async function runCall(callId, meta = {}) {
     callbacks: {
       onmessage: (message) => {
         if (message.serverContent?.inputTranscription?.text) {
+          if (callState.test && callState.lastSpeaker === "model" && callState.modelTurnText) console.log("[TESTE] IA:", callState.modelTurnText);
+          const echoBefore = callState.echoCount || 0;
           appendUserTranscript(callState, message.serverContent.inputTranscription.text);
+          if ((callState.echoCount || 0) > echoBefore) console.warn("Eco provável descartado (a voz da IA voltou pela linha), chamada", callId);
         }
         if (message.serverContent?.outputTranscription?.text) {
+          if (callState.test && callState.lastSpeaker === "user" && callState.userTurnText) console.log("[TESTE] Pessoa" + (callState.userTurnEcho ? " (eco)" : "") + ":", callState.userTurnText);
           // Vigia do que a IA falou: desconto, parcelamento, ameaça ou "registrei" sem sucesso do sistema.
           const said = appendModelTranscript(callState, message.serverContent.outputTranscription.text);
           for (const v of checkModelSpeech(said, callState)) {
@@ -256,6 +260,12 @@ function closeCall(id) {
   active.delete(id);
   s.stopPlayout();
   console.log("PCM playout stats:", JSON.stringify(s.playout.stats));
+  const cs = s.callState;
+  if (cs.test) {
+    if (cs.lastSpeaker === "model" && cs.modelTurnText) console.log("[TESTE] IA:", cs.modelTurnText);
+    if (cs.lastSpeaker === "user" && cs.userTurnText) console.log("[TESTE] Pessoa" + (cs.userTurnEcho ? " (eco)" : "") + ":", cs.userTurnText);
+  }
+  if (cs.echoCount) console.log("Eco provável na chamada", id, ":", cs.echoCount, "vez(es)");
   try { s.astra.close(); } catch {}
   try { s.gemini.close(); } catch {}
   if (!s.callState.outcome) console.log("Resultado da ligação:", JSON.stringify({ callId: id, direction: s.callState.meta.direction, outcome: "hung_up_without_close" }));

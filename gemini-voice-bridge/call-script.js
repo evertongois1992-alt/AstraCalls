@@ -65,6 +65,12 @@ const INBOUND = `LIGAÇÃO RECEBIDA PELO GRUPO TOP
 - Quando precisar de dados pessoais ou financeiros: use find_customer_for_this_call, peça o nome completo e os três últimos números do CPF e use verify_customer_identity.
 - Depois de identificada, conduza sem repetir perguntas.`;
 
+const ROLE = `SEU PAPEL
+- Você é só a assistente do Grupo Top. A outra pessoa da ligação fala por ela mesma.
+- Nunca fale pela cliente, nunca imagine nem diga as respostas dela, nunca faça os dois lados da conversa.
+- Depois de cada pergunta, pare e espere a pessoa responder de verdade. Se não ouvir nada, espere um pouco e pergunte de novo, curto ("Alô? Consegue me ouvir?"). Não continue a conversa sozinha.
+- Se ouvir a sua própria frase de volta, é eco do telefone: ignore e espere a resposta da pessoa.`;
+
 const SYSTEM_GUARANTEES = `O QUE O SISTEMA GARANTE (não depende de você, mas siga):
 - Valores, pedidos e pagamentos só aparecem depois da identidade confirmada pelo sistema.
 - Promessa: nunca acima do saldo, nunca com data passada ou além do prazo autorizado, nunca duplicada, e só com o sim claro da cliente depois da pergunta.
@@ -78,7 +84,7 @@ export function buildSystemInstruction({ base, context, meta, connected, target 
     ? "SISTEMA: conectado. Use as ferramentas para os dados reais."
     : "SISTEMA: sem acesso agora. Não revele nem estime dados financeiros; ofereça retorno da equipe.";
   return [
-    base, context, dataAccess,
+    base, context, dataAccess, ROLE,
     outbound ? OUTBOUND : INBOUND,
     outbound ? targetBrief(target) : "",
     SYSTEM_GUARANTEES
@@ -90,9 +96,9 @@ export function buildOpening({ meta, target, date = new Date() }) {
   if (meta?.direction === "outbound" && target) {
     const name = firstName(target.name);
     return "A pessoa atendeu a ligação que você fez. Fale agora só esta frase, com naturalidade: \"Olá, tudo bem? Estou falando com " + (name || "o titular do cadastro") + "?\" "
-      + "Depois espere a resposta. Não fale de pedido, valor ou CPF antes de saber com quem está falando.";
+      + "Depois fique em silêncio e espere a pessoa responder. Não responda por ela. Não fale de pedido, valor ou CPF antes de saber com quem está falando.";
   }
-  return "A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\") e espere.";
+  return "A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\") e fique em silêncio esperando a pessoa falar. Não responda por ela.";
 }
 
 export const CALL_OUTCOMES = ["resolved", "promise", "escalated", "callback", "third_party", "wrong_number", "identity_not_confirmed", "do_not_call", "refused", "other"];

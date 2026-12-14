@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise, checkModelSpeech, appendUserTranscript, appendModelTranscript } from "./rules.js";
+import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise, checkModelSpeech, appendUserTranscript, appendModelTranscript, isLikelyEcho } from "./rules.js";
 
 const order = { id: "o1", balance: 180, investigation: false, responsibility: false, needs_human_review: false };
 const opts = allowedPaymentOptions({ PROMISES_ENABLED: "true" });
@@ -79,4 +79,28 @@ test("transcrição da cliente junta os pedaços da mesma fala", () => {
   appendModelTranscript(st, "Que bom");
   appendUserTranscript(st, "Não", 3);
   assert.equal(st.lastUserUtterance, "Não");
+});
+
+test("eco: a voz da IA voltando pela linha não vale como resposta da cliente", () => {
+  const st = {};
+  appendModelTranscript(st, "Olá, tudo bem? Estou falando com a Claudia?", 1000);
+  appendUserTranscript(st, "Olá tudo bem estou falando com a Claudia", 2000);
+  assert.equal(st.lastUserUtterance, undefined);
+  assert.equal(st.echoCount, 1);
+  // resposta curta de verdade sempre vale
+  appendModelTranscript(st, "Estou falando com a Claudia?", 3000);
+  appendUserTranscript(st, "Sim", 4000);
+  assert.equal(st.lastUserUtterance, "Sim");
+  // fala nova da pessoa vale
+  appendModelTranscript(st, "Que bom.", 5000);
+  appendUserTranscript(st, "Pode falar, mas estou no trabalho agora", 6000);
+  assert.equal(st.lastUserUtterance, "Pode falar, mas estou no trabalho agora");
+  // a IA dizendo a fala da cliente e isso voltando como eco: não confirma nada
+  appendModelTranscript(st, "Sim, sou eu mesma, pode falar", 7000);
+  appendUserTranscript(st, "Sim sou eu mesma pode falar", 8000);
+  assert.equal(st.lastUserUtterance, "Pode falar, mas estou no trabalho agora");
+  // depois de 12 s a fala antiga da IA não conta mais como eco
+  appendModelTranscript(st, "vamos combinar a data", 9000);
+  appendUserTranscript(st, "vamos combinar a data então", 30000);
+  assert.equal(st.lastUserUtterance, "vamos combinar a data então");
 });
