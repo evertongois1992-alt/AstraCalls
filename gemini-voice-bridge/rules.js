@@ -31,8 +31,11 @@ export function identityState(callState) {
 }
 
 // Na ligação de saída, a confirmação "sou eu" basta, salvo telefone compartilhado.
-export function outboundConfirmationNeedsCpf(target) {
-  return !!(target && (target.sharedPhone || !target.cpf));
+// Decisão do dono (14/12): na ligação feita pelo Grupo Top, a pessoa confirma pelo nome
+// ("Estou falando com a Maria?"), sem CPF, mesmo em telefone de mais de um cadastro.
+// A ligação recebida continua pedindo nome completo e os três últimos do CPF.
+export function outboundConfirmationNeedsCpf(_target) {
+  return false;
 }
 
 // O que a empresa autoriza hoje. Nunca desconto, nunca parcelamento.

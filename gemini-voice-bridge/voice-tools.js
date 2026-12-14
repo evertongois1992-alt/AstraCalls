@@ -307,7 +307,7 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "confirm_called_person",
-      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apenas se apresente como assistente virtual do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema diz se já pode falar do assunto (e já devolve a conta) ou se precisa de confirmação segura pelo CPF.",
+      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apenas se apresente como assistente virtual do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema confere a fala e, se confirmar, já devolve a conta. Não peça CPF nesta ligação.",
       behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
@@ -319,7 +319,7 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "verify_customer_identity",
-      description: "Confirmação segura pelo CPF. Ligação RECEBIDA: envie candidate_ref, full_name e cpf_last3. Ligação FEITA pelo Grupo Top: só quando confirm_called_person pedir confirmação segura; envie só cpf_last3. Só depois de sucesso você pode consultar ou revelar valores. Duas falhas bloqueiam a consulta nesta ligação.",
+      description: "Confirmação segura pelo CPF. Só para ligação RECEBIDA: envie candidate_ref, full_name e cpf_last3. Na ligação FEITA pelo Grupo Top não use: lá a confirmação é pelo nome (confirm_called_person). Só depois de sucesso você pode consultar ou revelar valores. Duas falhas bloqueiam a consulta nesta ligação.",
       behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {
         candidate_ref: { type: "STRING", description: "Referência retornada por find_customer_for_this_call. Na ligação de saída pode ficar vazia." },
@@ -414,7 +414,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       // Ligação de saída: o cliente já foi escolhido antes de discar. Não procure de novo.
       if (callState.target) {
         callState.candidates = [callState.target];
-        return { ok: true, found: true, outbound_target: true, matches: [{ candidate_ref: callState.target.ref, name: callState.target.name, units: callState.target.units.map(u => u.name) }], message: "Cliente desta ligação já definido. Confirme que é a pessoa e peça os três últimos números do CPF." };
+        return { ok: true, found: true, outbound_target: true, matches: [{ candidate_ref: callState.target.ref, name: callState.target.name, units: callState.target.units.map(u => u.name) }], message: "Cliente desta ligação já definido. Pergunte se está falando com ela e, se confirmar, use confirm_called_person. Não peça CPF." };
       }
       if (callState.test) {
         const c = scenarioCustomer(callState.test.scenario);

@@ -15,10 +15,10 @@ test("sim explícito para registrar ou encaminhar", () => {
   for (const no of ["Não", "Espera um pouco", "Acho que sim mas não sei", "Deixa eu ver"]) assert.equal(affirmative(no), false, no);
 });
 
-test("telefone compartilhado ou sem CPF exige confirmação segura", () => {
+test("ligação de saída nunca pede CPF (decisão do dono)", () => {
   assert.equal(outboundConfirmationNeedsCpf({ cpf: "12345678901", sharedPhone: false }), false);
-  assert.equal(outboundConfirmationNeedsCpf({ cpf: "12345678901", sharedPhone: true }), true);
-  assert.equal(outboundConfirmationNeedsCpf({ cpf: "", sharedPhone: false }), true);
+  assert.equal(outboundConfirmationNeedsCpf({ cpf: "12345678901", sharedPhone: true }), false);
+  assert.equal(outboundConfirmationNeedsCpf({ cpf: "", sharedPhone: false }), false);
 });
 
 test("opções: nunca desconto nem parcelamento; promessa só se ligada", () => {
