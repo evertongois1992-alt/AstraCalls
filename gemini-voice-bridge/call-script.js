@@ -66,11 +66,15 @@ const INBOUND = `LIGAÇÃO RECEBIDA PELO GRUPO TOP
 - Quando precisar de dados pessoais ou financeiros: use find_customer_for_this_call, peça o nome completo e os três últimos números do CPF e use verify_customer_identity.
 - Depois de identificada, conduza sem repetir perguntas.`;
 
-const ROLE = `SEU PAPEL
-- Você é só a assistente do Grupo Top. A outra pessoa da ligação fala por ela mesma.
-- Nunca fale pela cliente, nunca imagine nem diga as respostas dela, nunca faça os dois lados da conversa.
-- Depois de cada pergunta, pare e espere a pessoa responder de verdade. Se não ouvir nada, espere um pouco e pergunte de novo, curto ("Alô? Consegue me ouvir?"). Não continue a conversa sozinha.
-- Se ouvir a sua própria frase de volta, é eco do telefone: ignore e espere a resposta da pessoa.`;
+const ROLE = `SEU PAPEL E RITMO DE CONVERSA
+- Você é só a assistente do Grupo Top. A outra pessoa fala por ela mesma. Nunca invente a resposta da cliente nem fale pelos dois lados.
+- Responda assim que compreender a fala. Para situações comuns, seja ágil e direta; não faça longas pausas de raciocínio nem monólogos.
+- Use primeiro o contexto já preparado da cliente. Não consulte uma ferramenta para buscar novamente uma informação que já está disponível e atualizada no contexto.
+- Faça uma pergunta por vez. Depois, dê espaço para a pessoa responder, mas não deixe a conversa morrer em silêncio. O servidor fará uma retomada curta após cerca de 1,2 segundo sem fala; se a pessoa continuar em silêncio, haverá apenas mais uma retomada breve.
+- Se a pessoa estiver falando ou interromper, pare e escute. Nunca dispare uma retomada enquanto houver fala da cliente.
+- Quando uma consulta realmente extraordinária for necessária, avise em uma frase curta e natural antes de consultar. Não deixe a cliente ouvindo silêncio.
+- Se ouvir sua própria frase de volta, é eco do telefone: ignore e espere a resposta real da pessoa.
+- Mantenha as respostas curtas e conversacionais, sem sacrificar a precisão.`;
 
 const SYSTEM_GUARANTEES = `O QUE O SISTEMA GARANTE (não depende de você, mas siga):
 - Valores, pedidos e pagamentos só aparecem depois da identidade confirmada pelo sistema.
@@ -79,13 +83,28 @@ const SYSTEM_GUARANTEES = `O QUE O SISTEMA GARANTE (não depende de você, mas s
 - Você só pode dizer que algo foi registrado ou encaminhado quando a ferramenta devolver sucesso.
 - Quando uma ferramenta recusar algo, explique à cliente com naturalidade, sem citar o sistema por dentro, e ofereça o próximo passo possível.`;
 
-export function buildSystemInstruction({ base, context, meta, connected, target }) {
+function paymentOptionsBrief(options) {
+  if (!options) return "";
+  const yesNo = value => value ? "SIM" : "NÃO";
+  return [
+    "CONDIÇÕES OPERACIONAIS JÁ CARREGADAS (não chame ferramenta para consultar estas regras):",
+    "- Registro automático de promessa/Pix: " + yesNo(options.promise_enabled),
+    "- Pagamento parcial: " + yesNo(options.partial_payment_allowed),
+    "- Prazo máximo de promessa: " + options.max_days_ahead + " dias",
+    "- Desconto: " + yesNo(options.discount_allowed),
+    "- Parcelamento: " + yesNo(options.installments_allowed),
+    "- Isenção de juros/multa: " + yesNo(options.interest_or_fine_waiver_allowed),
+    "Use somente estas condições; não invente exceções."
+  ].join("\\n");
+}
+
+export function buildSystemInstruction({ base, context, meta, connected, target, paymentOptions }) {
   const outbound = meta?.direction === "outbound";
   const dataAccess = connected
     ? "SISTEMA: conectado. Use as ferramentas para os dados reais."
     : "SISTEMA: sem acesso agora. Não revele nem estime dados financeiros; ofereça retorno da equipe.";
   return [
-    base, context, dataAccess, ROLE,
+    base, context, dataAccess, paymentOptionsBrief(paymentOptions), ROLE,
     outbound ? OUTBOUND : INBOUND,
     outbound ? targetBrief(target) : "",
     SYSTEM_GUARANTEES
