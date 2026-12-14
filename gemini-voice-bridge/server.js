@@ -414,19 +414,20 @@ function testPage(code) {
 <style>body{font-family:system-ui,sans-serif;max-width:640px;margin:24px auto;padding:0 16px;color:#222}.c{border:1px solid #ddd;border-radius:10px;padding:12px;margin:10px 0}.c b{display:block}.c small{color:#555;display:block;margin:4px 0}button{margin:6px 6px 0 0;padding:8px 12px}#status{margin:12px 0;font-weight:600}</style>
 <h2>Teste do atendimento (cliente simulada)</h2>
 <p>Nada aqui é cliente real e nada é gravado no BagTop. A IA só liga para o número de teste.</p>
-<p id="phones"></p>
+<p id="phones"></p><p id="pick" hidden><label>A IA liga para: <select id="phone"></select></label></p>
 <label><input type="checkbox" id="prom"> Simular promessa ligada (nada é gravado)</label>
 <div id="status"></div><div id="list"></div>
 <script>
 const code=${safeCode};const D=${data};
 const s=document.getElementById('status'),list=document.getElementById('list');
-document.getElementById('phones').textContent=D.phones.length?'Número de teste: '+D.phones.join(', '):'Modo de teste desligado: falta o número de teste no Coolify.';
+document.getElementById('phones').textContent=D.phones.length?'Números de teste: '+D.phones.join(', '):'Modo de teste desligado: falta o número de teste no Coolify.';
+const sel=document.getElementById('phone');D.phones.forEach((p,i)=>{const o=document.createElement('option');o.value=i;o.textContent=p;sel.appendChild(o);});if(D.phones.length>1)document.getElementById('pick').hidden=false;
 async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-voice-admin-code':code},body:JSON.stringify(body)});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'Não foi possível concluir');return d;}
 for(const c of D.scenarios){const el=document.createElement('div');el.className='c';
 for(const [tag,txt] of [['b',c.title],['small',c.summary],['small','Cliente: '+c.customer_name+' · 3 últimos do CPF: '+c.cpf_last3],['small','Como testar: '+c.how_to_play]]){const e=document.createElement(tag);e.textContent=txt;el.appendChild(e);}
 const promises=()=>document.getElementById('prom').checked;
-if(c.calls_you){const b=document.createElement('button');b.textContent='A IA liga para mim';b.onclick=async()=>{b.disabled=true;s.textContent='Ligando...';try{const r=await post('/test/outbound',{scenario:c.key,promises:promises()});s.textContent='Chamando '+r.phone+'. Atenda como a cliente.';}catch(e){s.textContent=e.message;}b.disabled=false;};el.appendChild(b);}
-const b2=document.createElement('button');b2.textContent='Eu ligo para a IA';b2.onclick=async()=>{try{await post('/test/inbound',{scenario:c.key,promises:promises()});s.textContent='Pronto. Nos próximos 20 minutos, a primeira ligação do número de teste será atendida como '+c.customer_name+'.';}catch(e){s.textContent=e.message;}};el.appendChild(b2);
+if(c.calls_you){const b=document.createElement('button');b.textContent='A IA liga para mim';b.onclick=async()=>{b.disabled=true;s.textContent='Ligando...';try{const r=await post('/test/outbound',{scenario:c.key,promises:promises(),phone_index:Number(sel.value||0)});s.textContent='Chamando '+r.phone+'. Atenda como a cliente.';}catch(e){s.textContent=e.message;}b.disabled=false;};el.appendChild(b);}
+const b2=document.createElement('button');b2.textContent='Eu ligo para a IA';b2.onclick=async()=>{try{await post('/test/inbound',{scenario:c.key,promises:promises()});s.textContent='Pronto. Nos próximos 20 minutos, a primeira ligação de um dos números de teste será atendida como '+c.customer_name+'.';}catch(e){s.textContent=e.message;}};el.appendChild(b2);
 list.appendChild(el);}
 </script></html>`;
 }
