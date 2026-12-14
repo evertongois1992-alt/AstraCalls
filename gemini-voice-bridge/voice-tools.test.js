@@ -196,3 +196,73 @@ test("promessa no prazo: pedido não é cobrável e a ligação não sairia", as
     assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: o.ref, amount: 100, due_date: today() }, st)).code, "PENDING_EXISTS");
   } finally { promiseRows = []; }
 });
+
+// ---------- Modo de teste (cliente simulada) ----------
+const tm = await import("./test-mode.js");
+
+test("modo de teste: número de teste com e sem o 9, e com ou sem 55", () => {
+  const phones = tm.parseTestPhones("5567911112222, lixo, 12");
+  assert.deepEqual(phones, ["5567911112222"]);
+  assert.equal(tm.isTestPhone("556711112222", phones), true);   // WhatsApp sem o 9
+  assert.equal(tm.isTestPhone("67911112222", phones), true);
+  assert.equal(tm.isTestPhone("5567911113333", phones), false);
+  assert.equal(tm.isTestPhone("5511911112222", phones), false); // outro DDD
+  assert.equal(tm.maskPhone("5567911112222"), "(67) *****-2222");
+});
+
+test("modo de teste: cada cenário passa pelas regras reais", () => {
+  const today = "2026-12-14";
+  const pv = tm.testAccount("promessa_vencida", today);
+  assert.equal(pv.eligibility.can_call, true);
+  assert.equal(pv.orders[0].promise_overdue, true);
+  const nv = tm.testAccount("nota_vencida", today);
+  assert.equal(nv.total_collectible, 412.9);
+  const dn = tm.testAccount("duas_notas", today);
+  assert.equal(dn.total_collectible, 158.7);
+  assert.equal(dn.total_awaiting_settlement, 340);
+  const av = tm.testAccount("nota_a_vencer", today);
+  assert.equal(av.eligibility.can_call, false);
+  assert.equal(av.upcoming_settlements[0].settlement_date, "2026-12-23");
+  const pp = tm.testAccount("promessa_no_prazo", today);
+  assert.equal(pp.orders[0].eligibility, "promise_active");
+  assert.equal(pp.eligibility.can_call, false);
+});
+
+test("modo de teste: só liga para o número de teste, e não liga onde a cliente real não receberia ligação", () => {
+  const phones = ["5567911112222"];
+  const plan = tm.planTestOutbound({ scenario: "nota_vencida", phones, today: "2026-12-14" });
+  assert.equal(plan.phone, "5567911112222");
+  assert.equal(plan.target.test.scenario, "nota_vencida");
+  assert.equal(plan.target.test.promisesEnabled, false);
+  assert.throws(() => tm.planTestOutbound({ scenario: "nota_a_vencer", phones, today: "2026-12-14" }), /não ligaria/);
+  assert.throws(() => tm.planTestOutbound({ scenario: "promessa_no_prazo", phones, today: "2026-12-14" }), /não ligaria/);
+  assert.throws(() => tm.planTestOutbound({ scenario: "nota_vencida", phones: [], today: "2026-12-14" }), /desligado/);
+  assert.throws(() => tm.planTestOutbound({ scenario: "nao_existe", phones, today: "2026-12-14" }), /não encontrado/);
+});
+
+test("modo de teste: atendimento inteiro sem nenhuma consulta nem gravação no BagTop", async () => {
+  const before = calls.length;
+  const st = { meta: { direction: "inbound", phone: "5567911112222" }, test: { scenario: "nota_vencida", promisesEnabled: true } };
+  const f = await vt.executeVoiceFunction("find_customer_for_this_call", {}, st);
+  assert.equal(f.matches[0].name, "ROSANA APARECIDA TESTE");
+  assert.equal((await vt.executeVoiceFunction("verify_customer_identity", { candidate_ref: "C1", full_name: "Rosana Aparecida Teste", cpf_last3: "602" }, st)).verified, true);
+  const acc = await vt.executeVoiceFunction("get_customer_account", {}, st);
+  assert.equal(acc.total_collectible, 412.9);
+  assert.equal((await vt.executeVoiceFunction("get_order_detail", { order_ref: "P1" }, st)).items.length > 0, true);
+  const prep = await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 412.9, due_date: today() }, st);
+  assert.equal(prep.prepared_only, true);
+  say(st, "Pode registrar");
+  assert.equal((await vt.executeVoiceFunction("confirm_payment_promise", {}, st)).executed, true);
+  assert.equal((await vt.executeVoiceFunction("prepare_human_escalation", { order_ref: "P1", reason: "teste", summary: "teste" }, st)).prepared_only, true);
+  say(st, "Sim, pode");
+  assert.equal((await vt.executeVoiceFunction("confirm_human_escalation", {}, st)).forwarded, true);
+  assert.equal(calls.length, before, "nenhuma chamada ao sistema");
+});
+
+test("modo de teste: promessa segue desligada se você não marcar a opção", async () => {
+  const st = { meta: { direction: "inbound", phone: "5567911112222" }, test: { scenario: "nota_vencida", promisesEnabled: false } };
+  await vt.executeVoiceFunction("find_customer_for_this_call", {}, st);
+  await vt.executeVoiceFunction("verify_customer_identity", { candidate_ref: "C1", full_name: "Rosana Aparecida Teste", cpf_last3: "602" }, st);
+  await vt.executeVoiceFunction("get_customer_account", {}, st);
+  assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 100, due_date: today() }, st)).disabled, true);
+});
