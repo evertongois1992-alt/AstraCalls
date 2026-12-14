@@ -98,7 +98,7 @@ export function buildOpening({ meta, target, date = new Date() }) {
     return "A pessoa atendeu a ligação que você fez. Fale agora só esta frase, com naturalidade: \"Olá, tudo bem? Estou falando com " + (name || "o titular do cadastro") + "?\" "
       + "Depois fique em silêncio e espere a pessoa responder. Não responda por ela. Não fale de pedido, valor ou CPF antes de saber com quem está falando.";
   }
-  return "A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\") e espere.";
+  return "A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\") e fique em silêncio esperando a pessoa falar. Não responda por ela.";
 }
 
 export const CALL_OUTCOMES = ["resolved", "promise", "escalated", "callback", "third_party", "wrong_number", "identity_not_confirmed", "do_not_call", "refused", "other"];

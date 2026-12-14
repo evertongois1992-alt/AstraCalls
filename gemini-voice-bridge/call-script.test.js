@@ -69,3 +69,9 @@ test("papel: a IA nunca fala pela cliente e espera depois de perguntar", () => {
   assert.match(out, /Nunca fale pela cliente/);
   assert.match(buildOpening({ meta: { direction: "outbound" }, target }), /Não responda por ela/);
 });
+
+test("papel vale também para a ligação recebida", () => {
+  const inb = buildSystemInstruction({ base: "P", context: "R", meta: { direction: "inbound" }, connected: true });
+  assert.match(inb, /Nunca fale pela cliente/);
+  assert.match(buildOpening({ meta: { direction: "inbound" } }), /Não responda por ela/);
+});
