@@ -28,5 +28,5 @@ test("farewell turns do not request a customer reply", () => {
 
 test("silence prompts are distinct and never answer for the customer", () => {
   assert.match(silenceNudgeInstruction(1), /Não responda pela pessoa/);
-  assert.match(silenceNudgeInstruction(2), /última intervenção/);
+  assert.match(silenceNudgeInstruction(2), /última frase/);
 });
