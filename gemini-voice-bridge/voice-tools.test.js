@@ -260,7 +260,23 @@ test("modo de teste: atendimento inteiro sem nenhuma consulta nem gravação no 
   assert.equal(prep.prepared_only, true);
   say(st, "Pode registrar");
   assert.equal((await vt.executeVoiceFunction("confirm_payment_promise", {}, st)).executed, true);
-  assert.equal((await vt.executeVoiceFunction("prepare_human_escalation", { order_ref: "P1", reason: "teste", summary: "teste" }, st)).prepared_only, true);
+  const escalation = await vt.executeVoiceFunction("prepare_human_escalation", {
+    order_ref: "P1", reason: "renegociacao_fora_de_60_dias",
+    summary: "Cliente propõe entrada de R$ 50 e duas parcelas mensais.",
+    proposal_total_amount: 450,
+    proposal_entry_amount: 50,
+    proposal_installment_amount: 200,
+    proposal_installments_count: 2,
+    proposal_frequency: "mensal",
+    proposal_first_payment_date: "2026-12-20",
+    proposal_final_payment_date: "2027-02-20",
+    proposal_payment_method: "Pix"
+  }, st);
+  assert.equal(escalation.prepared_only, true);
+  assert.match(st.pendingEscalation.body.mensagem, /PROPOSTA DA CLIENTE/);
+  assert.match(st.pendingEscalation.body.mensagem, /não aprovado/i);
+  assert.match(st.pendingEscalation.body.mensagem, /200,00/);
+  assert.match(st.pendingEscalation.body.mensagem, /Duas parcelas mensais|Quantidade de parcelas proposta: 2/);
   say(st, "Sim, pode");
   assert.equal((await vt.executeVoiceFunction("confirm_human_escalation", {}, st)).forwarded, true);
   assert.equal(calls.length, before, "nenhuma chamada ao sistema");

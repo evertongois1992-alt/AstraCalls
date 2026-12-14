@@ -90,8 +90,9 @@ function paymentOptionsBrief(options) {
   return [
     "CONDIÇÕES OPERACIONAIS JÁ CARREGADAS (não chame ferramenta para consultar estas regras):",
     "- Registro automático de promessa/Pix: " + yesNo(options.promise_enabled),
+    "- Objetivo da negociação: buscar quitação integral em até " + (options.negotiation_horizon_days || 60) + " dias, preferencialmente antes.",
     "- Pagamento parcial: " + yesNo(options.partial_payment_allowed),
-    "- Prazo máximo de promessa: " + options.max_days_ahead + " dias",
+    "- Prazo máximo de uma promessa individual: " + options.max_days_ahead + " dias",
     "- Desconto: " + yesNo(options.discount_allowed),
     "- Parcelamento: " + yesNo(options.installments_allowed),
     "- Isenção de juros/multa: " + yesNo(options.interest_or_fine_waiver_allowed),

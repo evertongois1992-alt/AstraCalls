@@ -40,12 +40,16 @@ export function outboundConfirmationNeedsCpf(_target) {
 
 // O que a empresa autoriza hoje. Nunca desconto, nunca parcelamento.
 export function allowedPaymentOptions(env = process.env) {
-  const maxDays = Number(env.PROMISE_MAX_DAYS || 30);
+  const maxDaysRaw = Number(env.PROMISE_MAX_DAYS || 60);
+  const horizonRaw = Number(env.NEGOTIATION_HORIZON_DAYS || 60);
+  const maxDays = Number.isFinite(maxDaysRaw) && maxDaysRaw > 0 ? Math.min(60, maxDaysRaw) : 60;
+  const negotiationHorizon = Number.isFinite(horizonRaw) && horizonRaw > 0 ? Math.min(60, horizonRaw) : 60;
   return {
     promise_enabled: env.PROMISES_ENABLED === "true",
     pix_link_with_promise: env.PROMISES_ENABLED === "true",
     partial_payment_allowed: env.PROMISE_ALLOW_PARTIAL !== "false",
-    max_days_ahead: Number.isFinite(maxDays) && maxDays > 0 ? maxDays : 30,
+    max_days_ahead: maxDays,
+    negotiation_horizon_days: negotiationHorizon,
     discount_allowed: false,
     installments_allowed: false,
     interest_or_fine_waiver_allowed: false

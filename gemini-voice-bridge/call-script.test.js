@@ -75,3 +75,26 @@ test("papel vale também para a ligação recebida", () => {
   assert.match(inb, /Nunca fale pela cliente/);
   assert.match(buildOpening({ meta: { direction: "inbound" } }), /Não responda por ela/);
 });
+
+test("instrução de negociação: prioriza quitação integral em até 60 dias e respeita os limites", () => {
+  const out = buildSystemInstruction({
+    base: "PERSONA",
+    context: "REGRAS",
+    meta: { direction: "outbound" },
+    connected: true,
+    target,
+    paymentOptions: {
+      promise_enabled: false,
+      partial_payment_allowed: true,
+      max_days_ahead: 60,
+      negotiation_horizon_days: 60,
+      discount_allowed: false,
+      installments_allowed: false,
+      interest_or_fine_waiver_allowed: false
+    }
+  });
+  assert.match(out, /quitação integral em até 60 dias/);
+  assert.match(out, /Registro automático de promessa\/Pix: NÃO/);
+  assert.match(out, /Parcelamento: NÃO/);
+  assert.match(out, /Desconto: NÃO/);
+});

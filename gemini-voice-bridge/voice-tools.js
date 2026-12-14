@@ -397,12 +397,20 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "prepare_human_escalation",
-      description: "Prepara um encaminhamento interno para gerente/administrativo, sem enviar ainda. Use para contestação, pagamento não localizado, divergência, pedido em investigação ou pedido de atendente. Depois explique à cliente e pergunte se autoriza encaminhar.",
+      description: "Prepara um encaminhamento interno para gerente/administrativo, sem enviar ainda. Use também quando a cliente não consegue quitar em até 60 dias ou propõe várias parcelas/condições fora do autorizado. Registre fielmente a proposta dela (entrada, valor por parcela, frequência, quantidade, datas e forma). Uma parcela de R$ 200 é apenas proposta para análise humana, nunca condição aprovada pela IA. Depois explique que depende de avaliação e pergunte se autoriza encaminhar.",
       behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {
         order_ref: { type: "STRING", description: "Referência do pedido relacionado, se houver." },
         reason: { type: "STRING", description: "Motivo curto: pagamento não localizado, não reconhece compra, divergência, pedido em investigação, renegociação ou atendimento humano." },
-        summary: { type: "STRING", description: "Resumo factual e curto do que a cliente relatou, sem inventar." }
+        summary: { type: "STRING", description: "Resumo factual e curto do que a cliente relatou, sem inventar." },
+        proposal_total_amount: { type: "NUMBER", description: "Valor total que a cliente propõe pagar, se informou." },
+        proposal_entry_amount: { type: "NUMBER", description: "Valor de entrada que a cliente consegue pagar, se informou." },
+        proposal_installment_amount: { type: "NUMBER", description: "Valor por parcela proposto pela cliente, por exemplo 200. Não significa aprovação." },
+        proposal_installments_count: { type: "NUMBER", description: "Quantidade de parcelas proposta pela cliente, se informou." },
+        proposal_frequency: { type: "STRING", description: "Frequência proposta: semanal, quinzenal, mensal ou outra." },
+        proposal_first_payment_date: { type: "STRING", description: "Data do primeiro pagamento proposta pela cliente, se informou." },
+        proposal_final_payment_date: { type: "STRING", description: "Data em que a cliente acredita que consegue quitar tudo, se informou." },
+        proposal_payment_method: { type: "STRING", description: "Forma de pagamento que a cliente prefere, se informou." }
       }, required: ["reason", "summary"] }
     },
     {
@@ -663,18 +671,37 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const managers = asArray(unwrapApi(managerResult)?.result);
       const ids = managers.map(x => x.id).filter(id => UUID_RE.test(String(id || "")));
       if (!ids.length) return { ok: false, message: "Não encontrei gerente autorizado para esta cliente/unidade. Encaminhe manualmente." };
+      const cleanProposalText = (value, max = 80) => String(value ?? "").replace(/[\\r\\n]+/g, " ").trim().slice(0, max);
+      const proposalLines = [];
+      const proposalMoney = (label, value) => {
+        const n = Number(value);
+        if (value !== undefined && value !== null && Number.isFinite(n) && n > 0) {
+          proposalLines.push(label + ": " + new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(n));
+        }
+      };
+      proposalMoney("Valor total proposto", args.proposal_total_amount);
+      proposalMoney("Entrada proposta", args.proposal_entry_amount);
+      proposalMoney("Valor por parcela proposto (não aprovado)", args.proposal_installment_amount);
+      const installmentCount = Number(args.proposal_installments_count);
+      if (Number.isInteger(installmentCount) && installmentCount > 0 && installmentCount <= 120) proposalLines.push("Quantidade de parcelas proposta: " + installmentCount);
+      if (args.proposal_frequency) proposalLines.push("Frequência proposta: " + cleanProposalText(args.proposal_frequency, 40));
+      if (args.proposal_first_payment_date) proposalLines.push("Primeiro pagamento proposto: " + cleanProposalText(args.proposal_first_payment_date, 30));
+      if (args.proposal_final_payment_date) proposalLines.push("Quitação total pretendida: " + cleanProposalText(args.proposal_final_payment_date, 30));
+      if (args.proposal_payment_method) proposalLines.push("Forma de pagamento preferida: " + cleanProposalText(args.proposal_payment_method, 40));
       const message = [
         "ATENDIMENTO POR VOZ - Grupo Top",
         "Cliente: " + customer.name,
         order ? "Pedido: " + order.code + " | Unidade: " + order.unit + " | Praça: " + order.plaza : "Unidade: " + (customer.units?.find(u => u.id === unitId)?.name || ""),
         "Motivo: " + String(args.reason || "").slice(0, 150),
         "Relato da cliente: " + String(args.summary || "").slice(0, 650),
-        "Solicitação: revisar e retornar à cliente. Não considerar a cobrança resolvida até conferência."
-      ].join("\\n");
+        proposalLines.length ? "PROPOSTA DA CLIENTE — NÃO APROVADA; requer avaliação humana:" : "",
+        ...proposalLines,
+        "Solicitação: avaliar as condições propostas e entrar em contato com a cliente. Não considerar a cobrança resolvida nem o parcelamento aprovado."
+      ].filter(Boolean).join("\\n");
       const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
       const p = await systemPreview(callState, {
         metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body,
-        entendimento: "Preparar encaminhamento interno para gerente revisar o relato da cliente; ainda não enviar.",
+        entendimento: "Preparar encaminhamento interno para gerente avaliar o relato e, se houver, a proposta de pagamento da cliente; a proposta ainda não está aprovada e nada deve ser registrado como acordo.",
         confianca: 95, duvidas: []
       });
       if (!p?.ok || !p?.codigo_de_confirmacao) return { ok: false, preview: p, message: "Não foi possível preparar o encaminhamento." };

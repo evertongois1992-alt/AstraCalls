@@ -26,8 +26,11 @@ test("opções: nunca desconto nem parcelamento; promessa só se ligada", () => 
   assert.equal(off.promise_enabled, false);
   assert.equal(off.discount_allowed, false);
   assert.equal(off.installments_allowed, false);
-  assert.equal(off.max_days_ahead, 30);
+  assert.equal(off.max_days_ahead, 60);
+  assert.equal(off.negotiation_horizon_days, 60);
   assert.equal(allowedPaymentOptions({ PROMISE_MAX_DAYS: "15" }).max_days_ahead, 15);
+  assert.equal(allowedPaymentOptions({ NEGOTIATION_HORIZON_DAYS: "45" }).negotiation_horizon_days, 45);
+  assert.equal(allowedPaymentOptions({ PROMISE_MAX_DAYS: "90" }).max_days_ahead, 60);
   assert.equal(allowedPaymentOptions({ PROMISE_ALLOW_PARTIAL: "false" }).partial_payment_allowed, false);
 });
 
