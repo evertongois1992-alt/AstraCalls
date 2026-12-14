@@ -38,6 +38,8 @@ const capacity = createCapacity(process.env.MAX_CONCURRENT_CALLS || 5);
 // Modo de teste: só estes números recebem ligação de teste ou são atendidos com cliente simulada.
 const TEST_PHONES = parseTestPhones(process.env.TEST_PHONES);
 let inboundTest = null; // { scenario, promisesEnabled, until }
+// Painel ASTRA que pode chamar as rotas de teste direto do navegador (com a chave do próprio painel).
+const PANEL_ORIGINS = String(process.env.PANEL_ORIGINS || "https://vjnuu2lpgvgpicgnejvbdo0p.38.52.128.2.sslip.io").split(",").map(s => s.trim().replace(/\/+$/, "")).filter(Boolean);
 const todayMs = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 const MAX_CONCURRENT_CALLS = capacity.limit;
 const { active, pendingOutbound, pendingIncoming } = capacity.state;
@@ -59,6 +61,13 @@ function safeMatch(a, b) {
   return aa.length > 0 && aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
 }
 function digits(v) { return String(v || "").replace(/\D/g, ""); }
+// Rotas de teste: código da página de discagem OU a chave-mestra do painel ASTRA (a mesma que a ponte usa).
+function testAuthorized(req) {
+  const code = req.headers["x-voice-admin-code"] || "";
+  if (VOICE_ADMIN_CODE && safeMatch(code, VOICE_ADMIN_CODE)) return true;
+  const key = req.headers["x-api-key"] || "";
+  return Boolean(ASTRACALLS_API_KEY) && safeMatch(key, ASTRACALLS_API_KEY);
+}
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = "";
@@ -488,14 +497,27 @@ async function requestHandler(req, res) {
     if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return html(res, 403, "Acesso não autorizado.");
     return html(res, 200, dialPage(code));
   }
+  if (url.pathname.startsWith("/test/")) {
+    const origin = String(req.headers.origin || "").replace(/\/+$/, "");
+    if (origin && PANEL_ORIGINS.includes(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Headers", "content-type, x-api-key, x-voice-admin-code");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    }
+    if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+  }
+  if (req.method === "GET" && url.pathname === "/test/scenarios") {
+    if (!testAuthorized(req)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
+    return json(res, 200, { ok: true, enabled: TEST_PHONES.length > 0, phones: TEST_PHONES.map(maskPhone), scenarios: listScenarios() });
+  }
   if (req.method === "GET" && url.pathname === "/teste") {
     const code = url.searchParams.get("code") || "";
     if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return html(res, 403, "Acesso não autorizado.");
     return html(res, 200, testPage(code));
   }
   if (req.method === "POST" && (url.pathname === "/test/outbound" || url.pathname === "/test/inbound")) {
-    const code = req.headers["x-voice-admin-code"] || "";
-    if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
+    if (!testAuthorized(req)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
     try {
       const body = JSON.parse(await readBody(req) || "{}");
       if (!TEST_PHONES.length) throw new Error("Modo de teste desligado: falta cadastrar o número de teste (TEST_PHONES) no Coolify.");
