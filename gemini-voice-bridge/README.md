@@ -39,3 +39,9 @@ Este piloto só conversa; não consulta dívida nem grava acordos. As ferramenta
 ## Testes
 node --test pcm-playout.test.js call-script.test.js rules.test.js
 node --experimental-test-module-mocks --test voice-tools.test.js
+
+## Modo de teste (cliente simulada)
+- Página: `/teste?code=CODIGO_ADMIN`. Precisa da variável `TEST_PHONES` (um ou mais números, com DDI e DDD). Sem ela, o modo de teste fica desligado.
+- "A IA liga para mim": disca só para o número de teste, com uma cliente inventada. Cenário em que a IA não ligaria para uma cliente real também não liga no teste (mostra o motivo).
+- "Eu ligo para a IA": nos 20 minutos seguintes, a primeira ligação recebida do número de teste é atendida como a cliente do cenário.
+- Nada é consultado nem gravado no BagTop: conta, itens, promessa e encaminhamento ao gerente são simulados (`test-scenarios.js`, `test-mode.js`).

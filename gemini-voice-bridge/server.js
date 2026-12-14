@@ -9,6 +9,7 @@ import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhon
 import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech } from "./rules.js";
 import { createCapacity } from "./capacity.js";
+import { parseTestPhones, isTestPhone, maskPhone, listScenarios, planTestOutbound } from "./test-mode.js";
 
 const {
   GEMINI_API_KEY,
@@ -34,6 +35,10 @@ const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 // Até MAX_CONCURRENT_CALLS ligações ao mesmo tempo (padrão 5). O AstraCalls aceita até
 // WACALLS_MAX_CALLS por sessão (padrão 8); a conta do Gemini também tem limite de sessões ao vivo.
 const capacity = createCapacity(process.env.MAX_CONCURRENT_CALLS || 5);
+// Modo de teste: só estes números recebem ligação de teste ou são atendidos com cliente simulada.
+const TEST_PHONES = parseTestPhones(process.env.TEST_PHONES);
+let inboundTest = null; // { scenario, promisesEnabled, until }
+const todayMs = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 const MAX_CONCURRENT_CALLS = capacity.limit;
 const { active, pendingOutbound, pendingIncoming } = capacity.state;
 const hasFreeSlot = capacity.hasFreeSlot;
@@ -148,6 +153,7 @@ async function runCall(callId, meta = {}) {
   const callState = {
     meta: { direction: meta.direction || "inbound", phone: meta.phone || "" },
     target,
+    test: meta.test || target?.test || null,
     candidates: target ? [target] : [],
     lastAudioAt: 0,
     outcome: null,
@@ -255,7 +261,14 @@ async function answerIncoming(event) {
     const sid = await resolveSession();
     if (event.sessionId !== sid) return;
     await api("/api/sessions/" + encodeURIComponent(sid) + "/calls/" + encodeURIComponent(event.id) + "/accept", { method: "POST", body: "{}" });
-    await runCall(event.id, { direction: "inbound", phone: event.phone || event.peer || "" });
+    const phone = event.phone || event.peer || "";
+    let test = null;
+    if (inboundTest && Date.now() < inboundTest.until && isTestPhone(phone, TEST_PHONES)) {
+      test = { scenario: inboundTest.scenario, promisesEnabled: inboundTest.promisesEnabled };
+      inboundTest = null; // vale para uma ligação só
+      console.log("[TESTE] Ligação recebida com cliente simulada:", test.scenario);
+    }
+    await runCall(event.id, { direction: "inbound", phone, test });
   } finally { pendingIncoming.delete(event.id); }
 }
 // Antes de discar, a equipe escolhe QUEM vai receber a ligação. Assim a assistente
@@ -335,6 +348,25 @@ async function startOutboundCall(phone, candidateRef) {
   } finally { capacity.release(); }
   return { ok: true, callId, status: "ringing", customer: displayName(target.name) };
 }
+async function startTestOutbound({ scenario, phoneIndex, promisesEnabled }) {
+  const plan = planTestOutbound({ scenario, phoneIndex, promisesEnabled, phones: TEST_PHONES, today: todayMs() });
+  if (phoneBusy(plan.phone)) throw new Error("Já existe uma ligação em andamento para o número de teste.");
+  if (!capacity.reserve()) throw new Error("Já há " + MAX_CONCURRENT_CALLS + " ligações em andamento. Espere uma terminar.");
+  let callId;
+  try {
+    const sid = await resolveSession();
+    const result = await api("/api/sessions/" + encodeURIComponent(sid) + "/calls", {
+      method: "POST", body: JSON.stringify({ phone: plan.phone, video: false, record: false })
+    });
+    callId = result?.call?.callId || result?.callId;
+    if (!callId) throw new Error("AstraCalls não retornou o identificador da chamada.");
+    pendingOutbound.set(callId, { direction: "outbound", phone: plan.phone, target: plan.target, test: plan.test });
+    console.log("[TESTE] Ligação de teste:", scenario, "para", maskPhone(plan.phone));
+    const id = callId;
+    setTimeout(() => { if (pendingOutbound.has(id)) pendingOutbound.delete(id); }, 90000).unref();
+  } finally { capacity.release(); }
+  return { ok: true, callId, status: "ringing", phone: maskPhone(plan.phone) };
+}
 async function startSSE() {
   const sid = await resolveSession();
   const url = new URL("/api/events", ASTRACALLS_BASE_URL);
@@ -373,6 +405,30 @@ async function startSSE() {
       } catch {}
     }
   }
+}
+function testPage(code) {
+  const safeCode = JSON.stringify(code);
+  const data = JSON.stringify({ scenarios: listScenarios(), phones: TEST_PHONES.map(maskPhone) }).replace(/</g, "\\u003c");
+  return `<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Teste do atendimento</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:24px auto;padding:0 16px;color:#222}.c{border:1px solid #ddd;border-radius:10px;padding:12px;margin:10px 0}.c b{display:block}.c small{color:#555;display:block;margin:4px 0}button{margin:6px 6px 0 0;padding:8px 12px}#status{margin:12px 0;font-weight:600}</style>
+<h2>Teste do atendimento (cliente simulada)</h2>
+<p>Nada aqui é cliente real e nada é gravado no BagTop. A IA só liga para o número de teste.</p>
+<p id="phones"></p>
+<label><input type="checkbox" id="prom"> Simular promessa ligada (nada é gravado)</label>
+<div id="status"></div><div id="list"></div>
+<script>
+const code=${safeCode};const D=${data};
+const s=document.getElementById('status'),list=document.getElementById('list');
+document.getElementById('phones').textContent=D.phones.length?'Número de teste: '+D.phones.join(', '):'Modo de teste desligado: falta o número de teste no Coolify.';
+async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-voice-admin-code':code},body:JSON.stringify(body)});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'Não foi possível concluir');return d;}
+for(const c of D.scenarios){const el=document.createElement('div');el.className='c';
+for(const [tag,txt] of [['b',c.title],['small',c.summary],['small','Cliente: '+c.customer_name+' · 3 últimos do CPF: '+c.cpf_last3],['small','Como testar: '+c.how_to_play]]){const e=document.createElement(tag);e.textContent=txt;el.appendChild(e);}
+const promises=()=>document.getElementById('prom').checked;
+if(c.calls_you){const b=document.createElement('button');b.textContent='A IA liga para mim';b.onclick=async()=>{b.disabled=true;s.textContent='Ligando...';try{const r=await post('/test/outbound',{scenario:c.key,promises:promises()});s.textContent='Chamando '+r.phone+'. Atenda como a cliente.';}catch(e){s.textContent=e.message;}b.disabled=false;};el.appendChild(b);}
+const b2=document.createElement('button');b2.textContent='Eu ligo para a IA';b2.onclick=async()=>{try{await post('/test/inbound',{scenario:c.key,promises:promises()});s.textContent='Pronto. Nos próximos 20 minutos, a primeira ligação do número de teste será atendida como '+c.customer_name+'.';}catch(e){s.textContent=e.message;}};el.appendChild(b2);
+list.appendChild(el);}
+</script></html>`;
 }
 function dialPage(code) {
   const safeCode = JSON.stringify(code);
@@ -430,6 +486,27 @@ async function requestHandler(req, res) {
     const code = url.searchParams.get("code") || "";
     if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return html(res, 403, "Acesso não autorizado.");
     return html(res, 200, dialPage(code));
+  }
+  if (req.method === "GET" && url.pathname === "/teste") {
+    const code = url.searchParams.get("code") || "";
+    if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return html(res, 403, "Acesso não autorizado.");
+    return html(res, 200, testPage(code));
+  }
+  if (req.method === "POST" && (url.pathname === "/test/outbound" || url.pathname === "/test/inbound")) {
+    const code = req.headers["x-voice-admin-code"] || "";
+    if (!VOICE_ADMIN_CODE || !safeMatch(code, VOICE_ADMIN_CODE)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
+    try {
+      const body = JSON.parse(await readBody(req) || "{}");
+      if (!TEST_PHONES.length) throw new Error("Modo de teste desligado: falta cadastrar o número de teste (TEST_PHONES) no Coolify.");
+      if (!listScenarios().some(s => s.key === body.scenario)) throw new Error("Cenário de teste não encontrado.");
+      if (url.pathname === "/test/inbound") {
+        inboundTest = { scenario: body.scenario, promisesEnabled: Boolean(body.promises), until: Date.now() + 20 * 60 * 1000 };
+        return json(res, 200, { ok: true, armed_until_minutes: 20 });
+      }
+      return json(res, 200, await startTestOutbound({ scenario: body.scenario, phoneIndex: body.phone_index, promisesEnabled: body.promises }));
+    } catch (err) {
+      return json(res, 400, { ok: false, error: String(err.message || err) });
+    }
   }
   if (req.method === "POST" && url.pathname === "/outbound/lookup") {
     const code = req.headers["x-voice-admin-code"] || "";

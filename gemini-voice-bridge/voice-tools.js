@@ -1,4 +1,5 @@
 import { classifyOrder, decideEligibility, ORDER_CLASS } from "./eligibility.js";
+import { scenarioCustomer, scenarioRaw, scenarioOrderItems } from "./test-scenarios.js";
 import { randomUUID } from "node:crypto";
 import { callMcpTool, getMcpUnits, mcpConnected } from "./mcp-client.js";
 import { CALL_OUTCOMES } from "./call-script.js";
@@ -209,16 +210,24 @@ export async function loadCustomerAccount(customer) {
   for (const [k, r] of Object.entries({ orders: ordersRes, promises: promisesRes, payments: paymentsRes, history: historyRes, units: unitsRes })) {
     if (!r.ok) console.warn("Consulta da conta falhou:", k, String(r.error?.message || r.error).slice(0, 200));
   }
-  const orderRows = ordersRes.ok ? ordersRes.value.rows : [];
-  const paymentRows = paymentsRes.ok ? paymentsRes.value : [];
-  const unitRows = unitsRes.ok ? unitsRes.value : [];
-  const historyRows = historyRes.ok ? historyRes.value : [];
-  const promiseRows = (promisesRes.ok ? promisesRes.value.rows : []).map(p => ({
+  return buildAccountSummary({
+    customer, data_status, today: todayLocal(),
+    orderRows: ordersRes.ok ? ordersRes.value.rows : [],
+    paymentRows: paymentsRes.ok ? paymentsRes.value : [],
+    unitRows: unitsRes.ok ? unitsRes.value : [],
+    historyRows: historyRes.ok ? historyRes.value : [],
+    promiseRawRows: promisesRes.ok ? promisesRes.value.rows : []
+  });
+}
+
+// Monta a conta a partir das linhas cruas. O modo de teste usa este mesmo caminho,
+// para que o cenário simulado passe pelas mesmas regras de uma cliente real.
+export function buildAccountSummary({ customer, data_status, today, orderRows, paymentRows, unitRows, historyRows, promiseRawRows }) {
+  const promiseRows = promiseRawRows.map(p => ({
     promise_id: p.promessaid, order_id: p.pedidoid, order_code: p.pedido,
     amount: Number(p.valor || 0), due_date: String(p.dataprometida || "").slice(0, 10),
     status: String(p.status || "").toUpperCase(), created_at: p.criadaem
   }));
-  const today = todayLocal();
   const orders = orderRows.map((o, i) => ({
     ref: "P" + (i + 1), id: o.pedidoid, code: o.pedido || "Pedido sem código",
     unit_id: o.unidadeid, unit: o.unidade, plaza: o.praca,
@@ -377,14 +386,42 @@ export function getVoiceFunctionDeclarations() {
   ];
 }
 
+// Modo de teste: cliente simulada, nenhuma consulta nem gravação no BagTop.
+async function accountFor(customer, callState) {
+  if (callState.test) {
+    const today = todayLocal();
+    return buildAccountSummary({ customer, today, ...scenarioRaw(callState.test.scenario, today) });
+  }
+  return loadCustomerAccount(customer);
+}
+function promisesOn(callState) {
+  return callState.test ? Boolean(callState.test.promisesEnabled) : process.env.PROMISES_ENABLED === "true";
+}
+// Prévia e execução no sistema. No teste, devolve sucesso simulado e não chama o BagTop.
+async function systemPreview(callState, args) {
+  if (callState.test) return { ok: true, codigo_de_confirmacao: "TESTE" };
+  return unwrapApi(await callMcpTool("sistema_api_previa", args));
+}
+async function systemExecute(callState, args) {
+  if (callState.test) { console.log("[TESTE] Nada gravado no BagTop:", args.caminho); return { executado: true, resposta: { result: {} } }; }
+  return callMcpTool("sistema_api_alterar", args);
+}
+
 export async function executeVoiceFunction(name, args, callState, services = {}) {
-  if (!(await mcpConnected())) return { ok: false, code: "MCP_NOT_CONNECTED", message: "O acesso ao sistema ainda não foi autorizado. Não consulte nem revele valores; ofereça encaminhamento humano." };
+  if (!callState.test && !(await mcpConnected())) return { ok: false, code: "MCP_NOT_CONNECTED", message: "O acesso ao sistema ainda não foi autorizado. Não consulte nem revele valores; ofereça encaminhamento humano." };
   switch (name) {
     case "find_customer_for_this_call": {
       // Ligação de saída: o cliente já foi escolhido antes de discar. Não procure de novo.
       if (callState.target) {
         callState.candidates = [callState.target];
         return { ok: true, found: true, outbound_target: true, matches: [{ candidate_ref: callState.target.ref, name: callState.target.name, units: callState.target.units.map(u => u.name) }], message: "Cliente desta ligação já definido. Confirme que é a pessoa e peça os três últimos números do CPF." };
+      }
+      if (callState.test) {
+        const c = scenarioCustomer(callState.test.scenario);
+        callState.candidates = [c];
+        callState.verifiedCustomer = null;
+        callState.accountSummary = null;
+        return { ok: true, found: true, matches: [{ candidate_ref: c.ref, name: c.name, units: c.units.map(u => u.name) }] };
       }
       const found = await findCustomersByPhone(callState.meta?.phone);
       if (found.code === "NO_CALLER_NUMBER") return { ok: false, code: "NO_CALLER_NUMBER", message: "Não consegui identificar o número de origem. Peça nome e encaminhe para atendimento humano; não procure por aproximação." };
@@ -410,7 +447,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       callState.verifiedCustomer = { id: target.id, name: target.name, units: target.units };
       callState.verifiedHow = "confirmed_by_name";
       // Já devolve a conta para evitar uma segunda consulta (e mais uma pausa) na conversa.
-      const account = await loadCustomerAccount(callState.verifiedCustomer);
+      const account = await accountFor(callState.verifiedCustomer, callState);
       callState.accountSummary = account;
       if (account.data_status.orders !== "ok") return { ok: true, verified: true, ...accountUnavailable() };
       return { ok: true, verified: true, account, message: "Identidade confirmada. Diga o motivo de forma natural, com base na conta abaixo. Não leia a lista: fale do que importa." };
@@ -441,7 +478,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
     case "get_customer_account": {
       const customer = callState.verifiedCustomer;
       if (!customer) return { ok: false, code: "IDENTITY_REQUIRED", message: "Confirme a identidade antes de consultar valores." };
-      const summary = await loadCustomerAccount(customer);
+      const summary = await accountFor(customer, callState);
       callState.accountSummary = summary;
       if (summary.data_status.orders !== "ok") return { ok: false, ...accountUnavailable() };
       return summary;
@@ -450,6 +487,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
       const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
       if (!order) return { ok: false, message: "Pedido não encontrado na conta consultada." };
+      if (callState.test) return { order_code: order.code, unit: order.unit, plaza: order.plaza, balance: order.balance, items: scenarioOrderItems(order) };
       const id = order.id;
       const sql = `
         SELECT pr.id::text AS produtoid, COALESCE(pr.titulo,'') AS produto,
@@ -468,7 +506,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
     }
     case "prepare_payment_promise": {
       if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
-      if (process.env.PROMISES_ENABLED !== "true") return { ok: false, disabled: true, message: "O registro automático de promessa está desligado neste piloto. Não diga que registrou. Repita o valor e a data que a pessoa propôs e pergunte se pode passar ao gerente da unidade para registrar (prepare_human_escalation com reason \"promessa de pagamento\" e o valor e a data no resumo)." };
+      if (!promisesOn(callState)) return { ok: false, disabled: true, message: "O registro automático de promessa está desligado neste piloto. Não diga que registrou. Repita o valor e a data que a pessoa propôs e pergunte se pode passar ao gerente da unidade para registrar (prepare_human_escalation com reason \"promessa de pagamento\" e o valor e a data no resumo)." };
       const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
       const amount = Number(args.amount);
       const due = String(args.due_date || "");
@@ -480,12 +518,11 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         valor: Number(amount.toFixed(2)), dataprometida: due, gerarpix: true,
         observacao: "Promessa registrada em ligação de voz com assistente virtual do Grupo Top; cliente confirmou valor e data."
       };
-      const preview = await callMcpTool("sistema_api_previa", {
+      const p = await systemPreview(callState, {
         metodo: "POST", caminho: "/desk/promessa/criar", corpo: body,
         entendimento: "A cliente confirmou que pretende pagar o valor e a data informados. A assistente está preparando a prévia; ainda não executou a promessa.",
         confianca: 95, duvidas: []
       });
-      const p = unwrapApi(preview);
       if (!p?.ok || !p?.codigo_de_confirmacao) return { ok: false, preview: p, message: "O sistema não aprovou a prévia. Não prometa que foi registrado." };
       callState.pendingPromise = { body, code: p.codigo_de_confirmacao, orderRef: order.ref, amount, due, unit: order.unit, unitAutoWhatsApp: !!unitSetting?.automatic_whatsapp, createdAt: Date.now() };
       return {
@@ -500,7 +537,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (callState.lastUserUtteranceAt < pending.createdAt || !affirmative(callState.lastUserUtterance)) {
         return { ok: false, message: "Não detectei um SIM explícito depois da pergunta de confirmação. Não executei nada. Pergunte novamente e aguarde a resposta." };
       }
-      const altered = await callMcpTool("sistema_api_alterar", {
+      const altered = await systemExecute(callState, {
         metodo: "POST", caminho: "/desk/promessa/criar", corpo: pending.body, confirmacao: pending.code
       });
       if (altered?.executado !== true) return { ok: false, executed: altered?.executado ?? false, result: altered, message: "O sistema não confirmou a criação. Não diga que a promessa foi registrada." };
@@ -512,7 +549,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       let delivery = pending.unitAutoWhatsApp ? "sistema_whatsapp" : "pending";
       const checkout = pix?.linkcheckout || pix?.checkoutUrl || pix?.url || "";
       const copy = pix?.copiaecola || pix?.copyPaste || "";
-      if (!pending.unitAutoWhatsApp && (checkout || copy) && callState.meta?.phone && services.sendWhatsAppText) {
+      if (!callState.test && !pending.unitAutoWhatsApp && (checkout || copy) && callState.meta?.phone && services.sendWhatsAppText) {
         const text = [
           "Grupo Top: conforme nossa ligação, sua promessa foi registrada.",
           "Pedido: " + (callState.accountSummary?.orders.find(o => o.ref === pending.orderRef)?.code || ""),
@@ -541,7 +578,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const order = args.order_ref ? callState.accountSummary?.orders.find(o => o.ref === args.order_ref) : null;
       const unitId = order?.unit_id || customer.units?.[0]?.id;
       if (!unitId) return { ok: false, message: "Não consegui identificar a unidade responsável. Encaminhe manualmente." };
-      const managerResult = await callMcpTool("sistema_api_consultar", {
+      const managerResult = callState.test ? { result: [{ id: "dddddddd-0000-4000-8000-000000000001" }] } : await callMcpTool("sistema_api_consultar", {
         caminho: "/desk/gerencia/listar", metodo: "POST", corpo: { clienteid: customer.id, unidadeid: unitId }
       });
       const managers = asArray(unwrapApi(managerResult)?.result);
@@ -556,12 +593,11 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         "Solicitação: revisar e retornar à cliente. Não considerar a cobrança resolvida até conferência."
       ].join("\\n");
       const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
-      const preview = await callMcpTool("sistema_api_previa", {
+      const p = await systemPreview(callState, {
         metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body,
         entendimento: "Preparar encaminhamento interno para gerente revisar o relato da cliente; ainda não enviar.",
         confianca: 95, duvidas: []
       });
-      const p = unwrapApi(preview);
       if (!p?.ok || !p?.codigo_de_confirmacao) return { ok: false, preview: p, message: "Não foi possível preparar o encaminhamento." };
       callState.pendingEscalation = { body, code: p.codigo_de_confirmacao, createdAt: Date.now() };
       return { ok: true, prepared_only: true, manager_count: ids.length, reason: args.reason, message: "Encaminhamento preparado, mas ainda não enviado. Pergunte à cliente se autoriza encaminhar ao gerente." };
@@ -570,7 +606,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const pending = callState.pendingEscalation;
       if (!pending || Date.now() - pending.createdAt > 5 * 60 * 1000) return { ok: false, message: "Não há encaminhamento válido. Prepare novamente." };
       if (callState.lastUserUtteranceAt < pending.createdAt || !affirmative(callState.lastUserUtterance)) return { ok: false, message: "Não detectei SIM explícito após a pergunta de autorização. Nenhum encaminhamento foi enviado." };
-      const altered = await callMcpTool("sistema_api_alterar", {
+      const altered = await systemExecute(callState, {
         metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: pending.body, confirmacao: pending.code
       });
       callState.pendingEscalation = null;
