@@ -197,11 +197,17 @@ export async function loadCustomerAccount(customer) {
     LIMIT 200
   `;
   const occurrencesSql = `
-    SELECT o.id::text AS ocorrenciaid, o.pedidoid::text AS pedidoid,
-           COALESCE(p.pedidocodigointerno,'') AS pedido,
+    SELECT o.id::text AS ocorrenciaid,
+           CASE WHEN o.pedidoid IN (SELECT p2.id FROM pedido p2 WHERE p2.clienteid = ${sqlQ(customerId)} AND p2.unidadeid IN (${inUnits}))
+                THEN o.pedidoid::text ELSE NULL END AS pedidoid,
+           CASE WHEN o.pedidoid IN (SELECT p2.id FROM pedido p2 WHERE p2.clienteid = ${sqlQ(customerId)} AND p2.unidadeid IN (${inUnits}))
+                THEN COALESCE(p.pedidocodigointerno,'') ELSE '' END AS pedido,
            o.funcionarioidinfrator::text AS funcionarioidinfrator,
            COALESCE(fi.nomecompleto,'') AS funcionarioenvolvido,
-           o.semanatrabalho, o.anotrabalho, COALESCE(o.descricao,'') AS descricao,
+           (o.pedidoid IN (SELECT p2.id FROM pedido p2 WHERE p2.clienteid = ${sqlQ(customerId)} AND p2.unidadeid IN (${inUnits}))) AS related_to_customer_order,
+           o.semanatrabalho, o.anotrabalho,
+           CASE WHEN o.pedidoid IN (SELECT p2.id FROM pedido p2 WHERE p2.clienteid = ${sqlQ(customerId)} AND p2.unidadeid IN (${inUnits}))
+                THEN COALESCE(o.descricao,'') ELSE '' END AS descricao,
            COALESCE(o.valor::numeric,0) AS valor, o.datacadastro::text AS data
     FROM ocorrenciapedido o
     LEFT JOIN pedido p ON p.id = o.pedidoid
@@ -296,9 +302,13 @@ export function buildAccountSummary({ customer, data_status, today, orderRows, p
     history: data_status.history === "ok" ? summarizeHistory(historyRows[0]) : null,
     seller_occurrences: data_status.occurrences === "ok" ? occurrenceRows.map(o => ({
       date: o.data, week: o.semanatrabalho, year: o.anotrabalho,
-      order_code: o.pedido || null, employee_name: o.funcionarioenvolvido || "",
+      scope: o.related_to_customer_order ? "pedido_da_cliente" : "historico_do_vendedor",
+      order_code: o.related_to_customer_order ? (o.pedido || null) : null,
+      employee_name: o.funcionarioenvolvido || "",
       employee_mentioned: Boolean(o.funcionarioidinfrator),
-      description: String(o.descricao || "").slice(0, 500), amount: Number(o.valor || 0)
+      description: o.related_to_customer_order ? String(o.descricao || "").slice(0, 500) : "",
+      category: o.related_to_customer_order ? "ocorrencia_do_pedido" : "ocorrencia_anterior_do_vendedor",
+      amount: Number(o.valor || 0)
     })) : null,
     orders,
     recent_payments: paymentRows.map(p => ({
