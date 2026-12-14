@@ -95,7 +95,7 @@ function paymentOptionsBrief(options) {
     "- Parcelamento: " + yesNo(options.installments_allowed),
     "- Isenção de juros/multa: " + yesNo(options.interest_or_fine_waiver_allowed),
     "Use somente estas condições; não invente exceções."
-  ].join("\\n");
+  ].join("\n");
 }
 
 export function buildSystemInstruction({ base, context, meta, connected, target, paymentOptions }) {
