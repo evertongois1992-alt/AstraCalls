@@ -30,7 +30,7 @@ export function expectsCustomerReply(text) {
 
 export function silenceNudgeInstruction(number) {
   if (number === 1) {
-    return "[CONTROLE_INTERNO] A cliente ficou em silêncio. Retome com uma frase curta e natural, por exemplo: 'Pode falar, estou te ouvindo'. Não responda por ela nem repita a pergunta literalmente.";
+    return "[CONTROLE_INTERNO] A cliente ficou em silêncio. Retome com uma frase curta e natural, por exemplo: 'Pode falar, estou te ouvindo'. Não responda pela pessoa nem repita a pergunta literalmente.";
   }
   return "[CONTROLE_INTERNO] A cliente continua em silêncio. Faça uma última frase curta oferecendo repetir a pergunta ou retornar depois. Não presuma resposta nem compromisso; depois aguarde.";
 }
