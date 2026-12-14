@@ -269,7 +269,11 @@ function summarizeForOperator(account) {
     total_in_responsibility_review: account.total_in_responsibility_review,
     open_orders: account.orders.length,
     collectible_orders: account.orders.filter(isCollectible).length,
-    total_awaiting_settlement: account.total_awaiting_settlement
+    total_awaiting_settlement: account.total_awaiting_settlement,
+    total_with_active_promise: account.total_with_active_promise,
+    can_call: account.eligibility.can_call,
+    decision: account.eligibility.decision,
+    reason: account.eligibility.reason
   };
 }
 async function lookupOutboundTarget(phone) {
@@ -299,14 +303,15 @@ async function startOutboundCall(phone, candidateRef) {
   if (!lookup || Date.now() - lookup.at > LOOKUP_TTL_MS) throw new Error("Busque o cliente antes de ligar.");
   const target = lookup.candidates.find(c => c.ref === String(candidateRef || ""));
   if (!target) throw new Error("Escolha o cliente que vai receber a ligação.");
-  if (!(target.account.total_collectible > 0)) {
-    throw new Error(target.account.total_awaiting_settlement > 0
-      && !(target.account.total_in_investigation || target.account.total_in_responsibility_review)
-      ? "Esse cliente só tem nota esperando o acerto do vendedor. Ainda não é débito, então não vou ligar."
-      : target.account.open_orders
-        ? "Esse cliente só tem pedidos em investigação, responsabilidade, fechados com saldo ou esperando acerto. Isso vai para o gerente ou para o vendedor, não para ligação automática."
-        : "Esse cliente não tem saldo em aberto. Não vou ligar.");
+  if (!target.account.can_call) throw new Error(target.account.reason);
+  // Nova checagem logo antes de discar: a busca pode ter até 10 minutos, e nesse tempo
+  // a cliente pode ter pago, prometido ou o pedido pode ter mudado de situação.
+  const fresh = await loadCustomerAccount(target);
+  if (!fresh.eligibility.can_call) {
+    outboundLookups.delete(number);
+    throw new Error("Conferi de novo antes de ligar. " + fresh.eligibility.reason);
   }
+  target.account = summarizeForOperator(fresh);
   if (phoneBusy(number)) throw new Error("Já existe uma ligação em andamento para esse número.");
   if (!hasFreeSlot()) throw new Error("Já há " + MAX_CONCURRENT_CALLS + " ligações em andamento. Espere uma terminar.");
   let callId;
@@ -383,9 +388,9 @@ async function post(path,body){const r=await fetch(path,{method:'POST',headers:{
 document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();list.innerHTML='';s.textContent='Buscando no cadastro...';const phone=document.getElementById('phone').value;
 try{const d=await post('/outbound/lookup',{phone});s.textContent='';
 for(const c of d.candidates){const el=document.createElement('div');el.className='c';
-const extra=((c.total_in_investigation||c.total_in_responsibility_review)?' · com o gerente: '+brl(c.total_in_investigation+c.total_in_responsibility_review):'')+(c.total_awaiting_settlement?' · esperando acerto (não é débito): '+brl(c.total_awaiting_settlement):'');
-el.innerHTML='<b></b><small></small>';el.querySelector('b').textContent=c.name;el.querySelector('small').textContent=(c.units||[]).join(', ')+' · a cobrar: '+brl(c.total_collectible)+' em '+c.collectible_orders+' pedido(s)'+extra;
-const btn=document.createElement('button');btn.textContent='Ligar para '+c.name.split(' ')[0];btn.disabled=!(c.total_collectible>0);
+const extra=((c.total_in_investigation||c.total_in_responsibility_review)?' · com o gerente: '+brl(c.total_in_investigation+c.total_in_responsibility_review):'')+(c.total_awaiting_settlement?' · esperando acerto (não é débito): '+brl(c.total_awaiting_settlement):'')+(c.total_with_active_promise?' · com promessa no prazo: '+brl(c.total_with_active_promise):'')+(c.can_call?'':' · não vou ligar: '+c.reason);
+el.innerHTML='<b></b><small></small>';el.querySelector('b').textContent=c.name;el.querySelector('small').textContent=c.decision==='data_unknown'?(c.units||[]).join(', ')+' · '+c.reason:(c.units||[]).join(', ')+' · a cobrar: '+brl(c.total_collectible)+' em '+c.collectible_orders+' pedido(s)'+extra;
+const btn=document.createElement('button');btn.textContent='Ligar para '+c.name.split(' ')[0];btn.disabled=!c.can_call;
 btn.onclick=async()=>{btn.disabled=true;s.textContent='Iniciando chamada...';try{const r=await post('/outbound',{phone,candidate_ref:c.candidate_ref});s.textContent='Chamando '+r.customer+'. A assistente assume quando atenderem.';}catch(err){s.textContent=err.message;btn.disabled=false;}};
 el.appendChild(btn);list.appendChild(el);}
 }catch(err){s.textContent=err.message;}});

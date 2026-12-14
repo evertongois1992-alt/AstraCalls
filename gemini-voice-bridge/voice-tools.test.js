@@ -7,12 +7,20 @@ const UNIT = "11111111-1111-1111-1111-111111111111";
 const CLIENT = "22222222-2222-2222-2222-222222222222";
 const ORDER = "33333333-3333-3333-3333-333333333333";
 const calls = [];
+const fail = { promises: false, orders: false, history: false };
+let promiseRows = [];
 mock.module(new URL("./mcp-client.js", import.meta.url).href, { namedExports: {
   mcpConnected: async () => true,
   getMcpUnits: async () => ({ unidades: [{ id: UNIT, nome: "Polo Teste" }] }),
   callMcpTool: async (name, args) => {
     calls.push({ name, args });
     const sql = String(args.sql || "");
+    if (sql.includes("FROM promessapagamento pp\n")) {
+      if (fail.promises) throw new Error("tempo esgotado");
+      return { linhas: promiseRows, truncado: false };
+    }
+    if (sql.includes("total_pedidos") && fail.history) throw new Error("tempo esgotado");
+    if (sql.includes("FROM pedido p") && !sql.includes("total_pedidos") && fail.orders) throw new Error("tempo esgotado");
     if (sql.includes("total_pedidos")) return { linhas: [{ total_pedidos: 6, quitados: 5, quitados_primeira: 5, primeiro_pedido: "2025-03-10", ultimo_pedido: "2026-11-20", promessas_quebradas: 0, promessas_total: 1 }] };
     if (sql.includes("FROM contatocliente")) return { linhas: [{ clienteid: CLIENT, nome: "MARIA TESTE", cpf: "111.222.333-44", unidadeid: UNIT, unidade: "Polo Teste" }] };
     if (sql.includes("FROM pedido p")) return { linhas: [
@@ -130,4 +138,61 @@ test("perfil do histórico", () => {
   assert.equal(vt.summarizeHistory({ total_pedidos: 8, quitados: 6, quitados_primeira: 6, promessas_quebradas: 2 }).profile, "precisa_de_cuidado");
   assert.equal(vt.summarizeHistory({ total_pedidos: 4, quitados: 2, quitados_primeira: 1 }).profile, "regular");
   assert.equal(vt.summarizeHistory(null), null);
+});
+
+const today = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande" }).format(new Date());
+async function confirmed() {
+  const st = outbound();
+  say(st, "Sou eu");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  return { st, r };
+}
+
+test("promessas que não vieram: nada de 'sem promessa', nada de promessa nova", async () => {
+  fail.promises = true;
+  try {
+    const { st, r } = await confirmed();
+    assert.equal(r.account.data_status.promises, "failed");
+    assert.equal(r.account.promises, null); // desconhecido, não lista vazia
+    assert.equal(r.account.eligibility.can_call, false);
+    assert.ok(r.account.data_warnings.some(w => /não diga que ela não tem promessa/i.test(w)));
+    const p = await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 100, due_date: today() }, st);
+    assert.equal(p.code, "PROMISES_UNKNOWN");
+  } finally { fail.promises = false; }
+});
+
+test("pedidos que não vieram: a IA não recebe valor nenhum (nem zero)", async () => {
+  fail.orders = true;
+  try {
+    const { st, r } = await confirmed();
+    assert.equal(r.code, "ACCOUNT_DATA_UNAVAILABLE");
+    assert.equal(r.account, undefined);
+    const g = await vt.executeVoiceFunction("get_customer_account", {}, st);
+    assert.equal(g.code, "ACCOUNT_DATA_UNAVAILABLE");
+    assert.equal(g.total_collectible, undefined);
+  } finally { fail.orders = false; }
+});
+
+test("histórico que não veio não derruba a conta, mas some da conversa", async () => {
+  fail.history = true;
+  try {
+    const { r } = await confirmed();
+    assert.equal(r.account.history, null);
+    assert.equal(r.account.eligibility.can_call, true);
+    assert.ok(r.account.data_warnings.some(w => /histórico/.test(w)));
+  } finally { fail.history = false; }
+});
+
+test("promessa no prazo: pedido não é cobrável e a ligação não sairia", async () => {
+  promiseRows = [{ promessaid: "p1", pedidoid: ORDER, pedido: "PD-TESTE", valor: "180", dataprometida: "2099-01-01", status: "PENDENTE" }];
+  try {
+    const { st, r } = await confirmed();
+    const o = r.account.orders.find(x => x.code === "PD-TESTE");
+    assert.equal(o.eligibility, "promise_active");
+    assert.equal(o.promise_due, "2099-01-01");
+    assert.equal(r.account.total_collectible, 0);
+    assert.equal(r.account.total_with_active_promise, 180);
+    assert.equal(r.account.eligibility.can_call, false);
+    assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: o.ref, amount: 100, due_date: today() }, st)).code, "PENDING_EXISTS");
+  } finally { promiseRows = []; }
 });

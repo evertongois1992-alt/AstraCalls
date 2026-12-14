@@ -32,6 +32,7 @@ Este piloto só conversa; não consulta dívida nem grava acordos. As ferramenta
 - agente-prompt.md: personalidade, jeito de falar, adaptação à cliente, negociação (o Gemini decide COMO conversar).
 - cobranca-context.md: regras de negócio da cobrança.
 - call-script.js: abertura e instruções por direção da ligação.
+- eligibility.js: motor de elegibilidade. Classifica cada pedido (cobrável, esperando acerto, promessa no prazo, investigação, responsabilidade, fechado com saldo, situação desconhecida) e decide se a ligação pode sair. Consulta que falhou ou veio cortada vira "não sei" e bloqueia a ligação; nunca vira "sem saldo" ou "sem promessa". A ligação de saída confere a conta de novo logo antes de discar.
 - rules.js: regras rígidas no código (O QUE pode ser feito): identidade antes de valores, teto e prazo da promessa, sem desconto/parcelamento, sim explícito, vigia do que a IA falou.
 - Variáveis: PROMISES_ENABLED (promessa com Pix), PROMISE_MAX_DAYS (padrão 30), PROMISE_ALLOW_PARTIAL (padrão true), SYSTEM_INSTRUCTION (substitui agente-prompt.md se definido).
 

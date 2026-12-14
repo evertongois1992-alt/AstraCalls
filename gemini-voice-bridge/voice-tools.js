@@ -1,3 +1,4 @@
+import { classifyOrder, decideEligibility, ORDER_CLASS } from "./eligibility.js";
 import { randomUUID } from "node:crypto";
 import { callMcpTool, getMcpUnits, mcpConnected } from "./mcp-client.js";
 import { CALL_OUTCOMES } from "./call-script.js";
@@ -27,6 +28,16 @@ function rowsFrom(value) {
 async function sqlRows(sql, limite = 100) {
   const r = await callMcpTool("consultar_sql", { sql, limite });
   return rowsFrom(r);
+}
+// Igual a sqlRows, mas diz se a resposta veio inteira. Erro continua sendo erro (quem chama decide).
+async function sqlRowsChecked(sql, limite = 100) {
+  const r = textFrom(await callMcpTool("consultar_sql", { sql, limite }));
+  const rows = rowsFrom(r);
+  const truncated = Boolean(r?.truncado) || rows.length >= limite;
+  return { rows, truncated };
+}
+async function settle(promise) {
+  try { return { ok: true, value: await promise }; } catch (error) { return { ok: false, error }; }
 }
 function unwrapApi(value) {
   const v = textFrom(value);
@@ -71,6 +82,7 @@ export function summarizeHistory(row) {
   };
 }
 export function isCollectible(o) {
+  if (o.eligibility) return o.eligibility === ORDER_CLASS.COLLECTIBLE;
   return !o.investigation && !o.responsibility && !o.needs_human_review && !o.awaiting_settlement && o.balance > 0;
 }
 function formatMoney(n) {
@@ -165,23 +177,44 @@ export async function loadCustomerAccount(customer) {
     WHERE p.clienteid = ${sqlQ(customerId)}
       AND p.unidadeid IN (${inUnits})
   `;
-  const [orderRows, paymentRows, unitRows, historyRows] = await Promise.all([
-    sqlRows(ordersSql, 100), sqlRows(paymentsSql, 30),
-    sqlRows(`SELECT id::text AS unidadeid, nomefantasia AS unidade, COALESCE(enviodepromessawhatsapp::text,'N') AS enviodepromessawhatsapp FROM unidade WHERE id IN (${inUnits})`, 50),
-    sqlRows(historySql, 1).catch(() => [])
+  // Promessas pelo id da cliente (exato). Antes era busca por nome na tela de promessas,
+  // e uma falha virava "sem promessa": isso podia cobrar quem já tinha prometido.
+  const promisesSql = `
+    SELECT pp.id::text AS promessaid, pp.pedidoid::text AS pedidoid, p.pedidocodigointerno AS pedido,
+           COALESCE(pp.valor::numeric,0) AS valor, pp.dataprometida::text AS dataprometida,
+           pp.status::text AS status, pp.datacadastro::text AS criadaem
+    FROM promessapagamento pp
+    LEFT JOIN pedido p ON p.id = pp.pedidoid
+    WHERE pp.clienteid = ${sqlQ(customerId)}
+      AND pp.unidadeid IN (${inUnits})
+    ORDER BY pp.datacadastro DESC
+    LIMIT 200
+  `;
+  const [ordersRes, paymentsRes, unitsRes, historyRes, promisesRes] = await Promise.all([
+    settle(sqlRowsChecked(ordersSql, 100)), settle(sqlRows(paymentsSql, 30)),
+    settle(sqlRows(`SELECT id::text AS unidadeid, nomefantasia AS unidade, COALESCE(enviodepromessawhatsapp::text,'N') AS enviodepromessawhatsapp FROM unidade WHERE id IN (${inUnits})`, 50)),
+    settle(sqlRows(historySql, 1)), settle(sqlRowsChecked(promisesSql, 200))
   ]);
-  const promiseRaw = await callMcpTool("sistema_api_consultar", {
-    caminho: "/desk/promessa/listar", metodo: "POST",
-    corpo: { page: 1, take: 200, unidadeids: unitIds, status: "TODAS", search: customer.name }
-  }).catch(() => null);
-  const promiseData = unwrapApi(promiseRaw);
-  const promiseRows = asArray(promiseData?.result || promiseData?.data || promiseData?.promessas)
-    .filter(p => String(p.clienteid || "") === customerId)
-    .map(p => ({
-      promise_id: p.promessaid, order_id: p.pedidoid, order_code: p.pedido,
-      amount: Number(p.valordodebito || 0), due_date: p.dataprometida,
-      status: p.statuspromessa, time_bucket: p.balde
-    }));
+  const statusOf = r => !r.ok ? "failed" : (r.value?.truncated ? "incomplete" : "ok");
+  const data_status = {
+    orders: statusOf(ordersRes),
+    promises: statusOf(promisesRes),
+    payments: paymentsRes.ok ? "ok" : "failed",
+    history: historyRes.ok ? "ok" : "failed"
+  };
+  for (const [k, r] of Object.entries({ orders: ordersRes, promises: promisesRes, payments: paymentsRes, history: historyRes, units: unitsRes })) {
+    if (!r.ok) console.warn("Consulta da conta falhou:", k, String(r.error?.message || r.error).slice(0, 200));
+  }
+  const orderRows = ordersRes.ok ? ordersRes.value.rows : [];
+  const paymentRows = paymentsRes.ok ? paymentsRes.value : [];
+  const unitRows = unitsRes.ok ? unitsRes.value : [];
+  const historyRows = historyRes.ok ? historyRes.value : [];
+  const promiseRows = (promisesRes.ok ? promisesRes.value.rows : []).map(p => ({
+    promise_id: p.promessaid, order_id: p.pedidoid, order_code: p.pedido,
+    amount: Number(p.valor || 0), due_date: String(p.dataprometida || "").slice(0, 10),
+    status: String(p.status || "").toUpperCase(), created_at: p.criadaem
+  }));
+  const today = todayLocal();
   const orders = orderRows.map((o, i) => ({
     ref: "P" + (i + 1), id: o.pedidoid, code: o.pedido || "Pedido sem código",
     unit_id: o.unidadeid, unit: o.unidade, plaza: o.praca,
@@ -197,9 +230,16 @@ export async function loadCustomerAccount(customer) {
     seller_first_name: displayFirst(o.vendedor),
     delivered_on: String(o.datapedido || "").slice(0, 10)
   }));
+  for (const o of orders) {
+    const c = classifyOrder(o, { promises: data_status.promises === "ok" ? promiseRows : [], today });
+    o.eligibility = c?.class || null;
+    if (c?.promise_due) o.promise_due = c.promise_due;
+    if (c?.promise_overdue) { o.promise_overdue = true; o.promise_overdue_since = c.promise_overdue_since; }
+  }
   const investigationBalance = orders.filter(o => o.investigation).reduce((a,o)=>a+o.balance,0);
   const responsibilityBalance = orders.filter(o => !o.investigation && o.responsibility).reduce((a,o)=>a+o.balance,0);
   const collectible = orders.filter(isCollectible).reduce((a,o)=>a+o.balance,0);
+  const promisedActive = orders.filter(o => o.eligibility === ORDER_CLASS.PROMISE_ACTIVE).reduce((a,o)=>a+o.balance,0);
   const awaiting = orders.filter(o => o.awaiting_settlement).reduce((a,o)=>a+o.balance,0);
   const summary = {
     customer_name: customer.name,
@@ -207,18 +247,39 @@ export async function loadCustomerAccount(customer) {
     total_in_investigation: Number(investigationBalance.toFixed(2)),
     total_in_responsibility_review: Number(responsibilityBalance.toFixed(2)),
     total_awaiting_settlement: Number(awaiting.toFixed(2)),
+    total_with_active_promise: Number(promisedActive.toFixed(2)),
+    data_status,
+    data_warnings: dataWarnings(data_status),
     note: "Pedidos com awaiting_settlement=true ainda esperam o acerto do vendedor: não são débito e não se cobra. Cobrável é só total_collectible.",
     upcoming_settlements: orders.filter(o => o.awaiting_settlement).map(o => ({ order_ref: o.ref, segment: o.segment, seller_first_name: o.seller_first_name, settlement_date: o.settlement_date })),
-    history: summarizeHistory(historyRows[0]),
+    history: data_status.history === "ok" ? summarizeHistory(historyRows[0]) : null,
     orders,
     recent_payments: paymentRows.map(p => ({
       order_code: p.pedido, amount: Number(p.valor || 0), form: p.forma,
       type: p.tipo, date: p.data, week: p.semana, year: p.ano, origin: p.origem
     })),
-    promises: promiseRows,
+    promises: data_status.promises === "ok" ? promiseRows : null,
     promise_delivery_by_unit: unitRows.map(u => ({ unit: u.unidade, automatic_whatsapp: isFlag(u.enviodepromessawhatsapp) }))
   };
+  summary.eligibility = decideEligibility(summary);
   return summary;
+}
+
+// Pedidos não vieram inteiros: a IA não pode falar de valores (nem de "zero").
+function accountUnavailable() {
+  return {
+    code: "ACCOUNT_DATA_UNAVAILABLE",
+    message: "O sistema não devolveu a conta inteira agora. Não fale valores, não diga que ela deve nem que não deve. Diga com naturalidade que o sistema não respondeu, ofereça retornar a ligação ou passar ao gerente, e registre o resultado."
+  };
+}
+
+function dataWarnings(st) {
+  const w = [];
+  if (st.orders !== "ok") w.push("A lista de pedidos não veio inteira. Não diga valores totais nem que a cliente não deve nada; diga que o sistema não respondeu e ofereça retorno ou o gerente.");
+  if (st.promises !== "ok") w.push("As promessas de pagamento não vieram. Não diga que ela não tem promessa e não registre promessa nova.");
+  if (st.payments !== "ok") w.push("Os pagamentos recentes não vieram. Não diga que ela não pagou; se disser que pagou, siga o fluxo de 'já paguei' e ofereça conferência.");
+  if (st.history !== "ok") w.push("O histórico não veio. Não comente o histórico dela.");
+  return w;
 }
 
 export function getVoiceFunctionDeclarations() {
@@ -345,6 +406,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       // Já devolve a conta para evitar uma segunda consulta (e mais uma pausa) na conversa.
       const account = await loadCustomerAccount(callState.verifiedCustomer);
       callState.accountSummary = account;
+      if (account.data_status.orders !== "ok") return { ok: true, verified: true, ...accountUnavailable() };
       return { ok: true, verified: true, account, message: "Identidade confirmada. Diga o motivo de forma natural, com base na conta abaixo. Não leia a lista: fale do que importa." };
     }
     case "get_allowed_payment_options": {
@@ -375,6 +437,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (!customer) return { ok: false, code: "IDENTITY_REQUIRED", message: "Confirme a identidade antes de consultar valores." };
       const summary = await loadCustomerAccount(customer);
       callState.accountSummary = summary;
+      if (summary.data_status.orders !== "ok") return { ok: false, ...accountUnavailable() };
       return summary;
     }
     case "get_order_detail": {
@@ -403,7 +466,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
       const amount = Number(args.amount);
       const due = String(args.due_date || "");
-      const check = validatePromise({ order, amount, dueDate: due, today: todayLocal(), existingPromises: callState.accountSummary.promises, options: allowedPaymentOptions(process.env) });
+      const check = validatePromise({ order, amount, dueDate: due, today: todayLocal(), existingPromises: callState.accountSummary.promises, promisesStatus: callState.accountSummary.data_status?.promises, options: allowedPaymentOptions(process.env) });
       if (!check.ok) return { ok: false, code: check.code, message: check.message };
       const unitSetting = callState.accountSummary.promise_delivery_by_unit.find(u => u.unit === order.unit);
       const body = {
