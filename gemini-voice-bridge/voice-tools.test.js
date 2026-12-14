@@ -266,3 +266,12 @@ test("modo de teste: promessa segue desligada se você não marcar a opção", a
   await vt.executeVoiceFunction("get_customer_account", {}, st);
   assert.equal((await vt.executeVoiceFunction("prepare_payment_promise", { order_ref: "P1", amount: 100, due_date: today() }, st)).disabled, true);
 });
+
+test("modo de teste: dois números de teste, cada um reconhecido e escolhido pelo índice", () => {
+  const phones = tm.parseTestPhones("5522997549353,5569999689392");
+  assert.equal(phones.length, 2);
+  assert.equal(tm.isTestPhone("556999689392", phones), true);
+  assert.equal(tm.isTestPhone("5522997549353", phones), true);
+  assert.equal(tm.planTestOutbound({ scenario: "nota_vencida", phones, phoneIndex: 1, today: "2026-12-14" }).phone, "5569999689392");
+  assert.equal(tm.planTestOutbound({ scenario: "nota_vencida", phones, today: "2026-12-14" }).phone, "5522997549353");
+});
