@@ -37,7 +37,7 @@ const vt = await import("./voice-tools.js");
 
 const target = { id: CLIENT, ref: "C1", name: "MARIA TESTE", cpf: "11122233344", units: [{ id: UNIT, name: "Polo Teste" }], sharedPhone: false };
 const outbound = (extra = {}) => ({ meta: { direction: "outbound", phone: "5567900000000" }, target: { ...target, ...extra }, candidates: [target] });
-const say = (st, text) => { st.lastUserUtterance = text; st.lastUserUtteranceAt = Date.now() + 1; st.lastSpeaker = "user"; };
+const say = (st, text) => { st.lastUserUtterance = text; st.lastUserUtteranceAt = Math.max(Date.now(), (st.lastUserUtteranceAt || 0) + 1); st.lastSpeaker = "user"; st.userTurnEcho = false; };
 
 test("saída: nada de valores antes de a pessoa confirmar quem é", async () => {
   const st = outbound();

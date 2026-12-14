@@ -724,7 +724,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
           ? "A investigação inicial está completa. Explique o que foi relatado, não conclua que o pagamento ocorreu sem comprovante/conciliação e, se a divergência continuar, prepare o encaminhamento ao gerente com todos os dados."
           : state.status === "CUSTOMER_DECLINED"
             ? "A cliente recusou informar mais detalhes. Não pressione. Registre o que foi informado e, se ela autorizar, encaminhe para análise humana indicando claramente os campos não informados."
-            : "Continue a investigação com UMA pergunta por vez. Faça agora a pergunta indicada em next_question. Não encaminhe ao gerente ainda e não peça novo pagamento.";
+            : "Continue a investigação com UMA pergunta por vez. Faça agora a pergunta indicada em next_question. Não encaminhe ao gerente ainda e não peça novo pagamento."
       };
     }
     case "prepare_payment_promise": {
