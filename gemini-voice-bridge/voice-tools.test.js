@@ -344,11 +344,28 @@ test("consulta indisponível: chamadas concorrentes compartilham uma consulta e 
     ]);
     assert.ok(results.every(r => r.ok === false && r.verified === true && r.code === "ACCOUNT_DATA_UNAVAILABLE" && r.finish_call === "other"));
     const after = calls.length;
-    assert.equal(calls.slice(before, after).filter(x => String(x.args.sql).includes("FROM pedido p") && !String(x.args.sql).includes("total_pedidos")).length, 1);
+    assert.equal(calls.slice(before, after).filter(x => String(x.args.sql).includes("FROM pedido p") && !String(x.args.sql).includes("total_pedidos") && !String(x.args.sql).includes("FROM ocorrenciapedido")).length, 1);
     for (let i = 0; i < 8; i++) {
       assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "ACCOUNT_DATA_UNAVAILABLE");
     }
     assert.equal(calls.length, after);
     assert.equal(st.accountSummary, null);
   } finally { fail.orders = false; }
+});
+
+test("saída: contexto preparado antes da ligação evita nova consulta ao MCP após a confirmação", async () => {
+  const preparedAccount = {
+    data_status: { orders: "ok", promises: "ok", payments: "ok", history: "ok", occurrences: "ok" },
+    total_collectible: 180,
+    orders: [{ id: ORDER, code: "PD-TESTE", balance: 180 }]
+  };
+  const st = outbound({ preparedAccount, preparedAt: Date.now() });
+  say(st, "Sou eu");
+  const before = calls.length;
+  const confirmed = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(confirmed.verified, true);
+  assert.equal(confirmed.account, preparedAccount);
+  const account = await vt.executeVoiceFunction("get_customer_account", {}, st);
+  assert.equal(account.total_collectible, 180);
+  assert.equal(calls.length, before, "a conta preparada deve ser reutilizada sem nova consulta SQL");
 });
