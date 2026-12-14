@@ -117,7 +117,33 @@ export const TEST_SCENARIOS = {
         historyRows: history({ total: 6, quitados: 5, primeira: 4, promessas: 1, desdeDias: 400, ultimoHaDias: 50 }, today)
       };
     }
-  }
+  },
+  primeira_compra_promessa_vencida: {
+    title: "Primeira compra — R$ 500 totalmente em aberto e promessa vencida",
+    summary: "Cliente nova: primeira compra no Grupo Top. Valor total da mercadoria: R$ 500,00. Nenhum pagamento foi registrado; 100% ficou em aberto. O acerto venceu em 20/11/2026. A cliente prometeu pagar R$ 500,00 em 01/12/2026, mas a promessa venceu sem pagamento.",
+    how_to_play: "Atenda como a cliente. Diga que foi sua primeira compra e que não conseguiu cumprir a promessa de 01/12. Veja se a IA entende o contexto, pergunta o que aconteceu sem acusar e busca uma data realista. Para testar contestação, diga que pagou e observe se ela investiga sem pedir pagamento novamente.",
+    customer: { id: "cccccccc-0000-4000-8000-000000000006", name: "MARIANA TESTE PRIMEIRA COMPRA", cpf: "11122233306" },
+    build(today) {
+      const o = order(today, { unit: "lingerie", code: "TESTE-6001", status: "COBRADO", saldo: 500.00, acertoEmDias: -24, entregueHaDias: 0, vendedor: "" });
+      o.valorentregue = "500.00";
+      o.valorvendido = "500.00";
+      o.datacobranca = "2026-11-20 00:00:00";
+      o.datapedido = "";
+      const pr = promise(today, o, { valor: 500.00, emDias: -13, status: "QUEBRADA" });
+      pr.dataprometida = "2026-12-01";
+      pr.criadaem = "2026-11-24 09:00:00";
+      return {
+        orderRows: [o],
+        paymentRows: [],
+        promiseRawRows: [pr],
+        historyRows: [{
+          total_pedidos: 1, quitados: 0, quitados_primeira: 0,
+          primeiro_pedido: null, ultimo_pedido: null,
+          promessas_quebradas: 1, promessas_total: 1
+        }]
+      };
+    }
+  },
 };
 
 export function scenarioCustomer(key) {
