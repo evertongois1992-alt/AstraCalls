@@ -309,8 +309,8 @@ async function runCall(callId, meta = {}) {
           if (data && (!part.inlineData.mimeType || part.inlineData.mimeType.startsWith("audio/pcm"))) {
             playout.push(Buffer.from(data, "base64"));
             callState.lastAudioAt = Date.now();
-            if (!callState.firstResponseAudioLogged && callState.lastUserUtteranceAt) {
-              console.log("[LATENCIA] primeira resposta de áudio após transcrição:", Date.now() - callState.lastUserUtteranceAt, "ms; chamada", callId);
+            if (!callState.firstResponseAudioLogged && callState.lastUserVoiceAt) {
+              console.log("[LATENCIA] primeira resposta de áudio após atividade de fala:", Date.now() - callState.lastUserVoiceAt, "ms; chamada", callId);
               callState.firstResponseAudioLogged = true;
             }
           }
