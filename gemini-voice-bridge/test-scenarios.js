@@ -43,7 +43,7 @@ export const TEST_SCENARIOS = {
   promessa_vencida: {
     title: "Promessa vencida",
     summary: "Nota de lingerie cobrada há 25 dias. Ela prometeu pagar há 5 dias e não pagou.",
-    how_to_play: "Atenda como a cliente. Tente uma desculpa (esqueci, o dinheiro não entrou) e veja se a IA pergunta o que aconteceu antes de propor nova data.",
+    how_to_play: "Atenda como a cliente. Diga que não reconhece o saldo e que acredita já ter pago. O cenário tem um Pix de R$ 50,00 registrado e saldo restante de R$ 236,40. A IA deve perguntar se você está falando desse Pix ou de outro pagamento; depois investigar se quitou tudo ou parte, forma, valor, data, quem recebeu e comprovante. Ela não pode encaminhar ao gerente antes de reunir essas informações ou você recusar explicitamente responder.",
     customer: { id: "cccccccc-0000-4000-8000-000000000001", name: "CLAUDIA REGINA TESTE", cpf: "11122233301" },
     build(today) {
       const o = order(today, { unit: "lingerie", code: "TESTE-1001", status: "COBRADO", saldo: 236.40, acertoEmDias: -25, entregueHaDias: 60, vendedor: "FERNANDA" });

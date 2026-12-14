@@ -70,6 +70,7 @@ test("vigia da fala: desconto, parcelamento, ameaça e 'registrei' sem sucesso",
   assert.deepEqual(checkModelSpeech("dá pra dividir em três vezes", st).map(v => v.id), ["installments"]);
   assert.deepEqual(checkModelSpeech("senão vai pro Serasa", st).map(v => v.id), ["threat"]);
   assert.deepEqual(checkModelSpeech("Pronto, registrei a sua promessa", st).map(v => v.id), ["promise_claim"]);
+  assert.deepEqual(checkModelSpeech("Vou encaminhar para o gerente", st).map(v => v.id), ["escalation_claim"]);
   const ok = { promiseExecuted: true, escalationSent: true };
   assert.deepEqual(checkModelSpeech("Pronto, registrei a sua promessa e já encaminhei para o gerente", ok), []);
   assert.deepEqual(checkModelSpeech("Entendi, vou conferir as duas partes separadamente", {}), []);
@@ -82,6 +83,16 @@ test("transcrição da cliente junta os pedaços da mesma fala", () => {
   appendModelTranscript(st, "Que bom");
   appendUserTranscript(st, "Não", 3);
   assert.equal(st.lastUserUtterance, "Não");
+});
+
+test("alegação de pagamento da cliente ativa a investigação; eco não ativa", () => {
+  const st = {};
+  appendUserTranscript(st, "Eu já paguei isso por Pix", 1000);
+  assert.equal(st.paymentClaimDetected, true);
+  const echo = {};
+  appendModelTranscript(echo, "Eu já paguei isso por Pix", 1000);
+  appendUserTranscript(echo, "Eu já paguei isso por Pix", 2000);
+  assert.equal(echo.paymentClaimDetected, undefined);
 });
 
 test("eco: a voz da IA voltando pela linha não vale como resposta da cliente", () => {

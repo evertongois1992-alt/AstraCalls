@@ -282,6 +282,58 @@ test("modo de teste: atendimento inteiro sem nenhuma consulta nem gravação no 
   assert.equal(calls.length, before, "nenhuma chamada ao sistema");
 });
 
+test("alegação de pagamento: bloqueia encaminhamento até investigar forma, valor, data, recebedor e comprovante", async () => {
+  const st = outbound();
+  st.test = { scenario: "promessa_vencida", promisesEnabled: false };
+  st.verifiedCustomer = { id: CLIENT, name: target.name, units: target.units };
+  st.accountSummary = {
+    orders: [{ ref: "P1", id: ORDER, code: "PD-TESTE", unit_id: UNIT, unit: "Polo Teste", plaza: "Praça Teste" }],
+    data_status: { payments: "ok" },
+    recent_payments: [{ order_code: "PD-TESTE", amount: 50, form: "PIX", date: "2026-11-24" }]
+  };
+  st.paymentClaimDetected = true;
+  say(st, "Eu já paguei essa nota");
+  let blocked = await vt.executeVoiceFunction("prepare_human_escalation", { order_ref: "P1", reason: "pagamento não localizado", summary: "Cliente afirma que já pagou." }, st);
+  assert.equal(blocked.code, "PAYMENT_INVESTIGATION_REQUIRED");
+  let r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", claim_scope: "TOTAL" }, st);
+  assert.match(r.next_question, /Pix de R\$ 50,00/);
+  say(st, "Esse Pix de 50 foi um pagamento, mas fiz outro em dinheiro");
+  r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", registered_payment_relation: "ADICIONAL", payment_method: "AMBOS", pix_amount: 50, cash_amount: 130 }, st);
+  assert.match(r.next_question, /dia|semana/);
+  say(st, "Foi na semana passada");
+  r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", payment_date: "na semana passada" }, st);
+  assert.match(r.next_question, /vendedor/);
+  say(st, "Entreguei para o Carlos");
+  r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", payment_recipient: "Carlos" }, st);
+  assert.match(r.next_question, /comprovante|recibo/);
+  say(st, "Tenho o comprovante do Pix e posso enviar");
+  r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", proof_status: "PODE_ENVIAR" }, st);
+  assert.equal(r.status, "READY");
+  assert.equal(r.ready_for_review, true);
+  const escalation = await vt.executeVoiceFunction("prepare_human_escalation", {
+    order_ref: "P1", reason: "pagamento não localizado",
+    summary: "Cliente afirma quitação integral; relata Pix e dinheiro."
+  }, st);
+  assert.equal(escalation.prepared_only, true);
+  assert.match(st.pendingEscalation.body.mensagem, /INVESTIGAÇÃO DE PAGAMENTO/);
+  assert.match(st.pendingEscalation.body.mensagem, /Carlos/);
+  assert.match(st.pendingEscalation.body.mensagem, /na semana passada/);
+  assert.match(st.pendingEscalation.body.mensagem, /PODE_ENVIAR/);
+});
+
+test("alegação de pagamento: permite encaminhar sem detalhes adicionais somente se a cliente recusar responder", async () => {
+  const st = outbound();
+  st.test = { scenario: "promessa_vencida", promisesEnabled: false };
+  st.verifiedCustomer = { id: CLIENT, name: target.name, units: target.units };
+  st.accountSummary = { orders: [{ ref: "P1", id: ORDER, code: "PD-TESTE", unit_id: UNIT, unit: "Polo Teste" }], data_status: { payments: "ok" }, recent_payments: [] };
+  st.paymentClaimDetected = true;
+  say(st, "Não quero responder mais perguntas");
+  const r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", client_refused: true }, st);
+  assert.equal(r.status, "CUSTOMER_DECLINED");
+  const escalation = await vt.executeVoiceFunction("prepare_human_escalation", { order_ref: "P1", reason: "pagamento contestado", summary: "Cliente recusou informar detalhes." }, st);
+  assert.equal(escalation.prepared_only, true);
+  assert.match(st.pendingEscalation.body.mensagem, /recusou informar/);
+});
 test("modo de teste: promessa segue desligada se você não marcar a opção", async () => {
   const st = { meta: { direction: "inbound", phone: "5567911112222" }, test: { scenario: "nota_vencida", promisesEnabled: false } };
   await vt.executeVoiceFunction("find_customer_for_this_call", {}, st);

@@ -380,6 +380,26 @@ export function getVoiceFunctionDeclarations() {
       }, required: ["order_ref"] }
     },
     {
+      name: "update_payment_investigation",
+      description: "Use OBRIGATORIAMENTE quando a cliente disser que já pagou, pagou uma parte ou que o saldo não considera um pagamento. Comece logo após a alegação e chame novamente depois de cada resposta da cliente. A ferramenta conduz uma pergunta por vez: compara pagamentos já registrados para o pedido e pergunta se é aquele ou outro; depois coleta se quitou tudo ou parte, forma, valores, data aproximada, quem recebeu/beneficiário e comprovante. Informe somente o que a cliente realmente disse. Se ela não souber, use unknown_fields; se recusar responder, use client_refused=true. Siga next_question até ready_for_review=true. NÃO encaminhe ao gerente antes disso, salvo recusa explícita da cliente.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {
+        order_ref: { type: "STRING", description: "Referência do pedido em discussão, por exemplo P1." },
+        registered_payment_relation: { type: "STRING", enum: ["MESMO", "ADICIONAL", "OUTRO", "NAO_LEMBRA"], description: "Se o pagamento já encontrado no sistema é o que a cliente está mencionando, se ela fez outro além dele ou se não lembra." },
+        claim_scope: { type: "STRING", enum: ["TOTAL", "PARCIAL", "NAO_SABE"], description: "Se a cliente afirma que quitou tudo ou fez apenas parte do pagamento." },
+        payment_method: { type: "STRING", enum: ["PIX", "DINHEIRO", "AMBOS", "OUTRO", "NAO_LEMBRA"], description: "Forma de pagamento relatada pela cliente." },
+        payment_amount: { type: "NUMBER", description: "Valor total que a cliente afirma ter pago, quando foi uma forma só ou quando sabe apenas o total." },
+        pix_amount: { type: "NUMBER", description: "Valor que a cliente afirma ter pago por Pix, se houver." },
+        cash_amount: { type: "NUMBER", description: "Valor que a cliente afirma ter entregue em dinheiro, se houver." },
+        payment_date: { type: "STRING", description: "Data ou período aproximado informado pela cliente. Preserve expressões como 'na semana passada' se não souber o dia." },
+        payment_recipient: { type: "STRING", description: "Nome do vendedor que recebeu o dinheiro ou nome que apareceu como recebedor do Pix, conforme informado." },
+        proof_status: { type: "STRING", enum: ["TEM", "PODE_ENVIAR", "NAO_TEM", "NAO_SABE", "RECUSOU"], description: "Se tem comprovante/recibo e se consegue encaminhar pelo canal oficial." },
+        unknown_fields: { type: "ARRAY", items: { type: "STRING", enum: ["pagamento_registrado", "escopo", "forma", "valor", "divisao", "data", "recebedor", "comprovante"] }, description: "Campos que a cliente explicitamente disse não lembrar ou não saber. Não use para campos que ainda não foram perguntados." },
+        client_refused: { type: "BOOLEAN", description: "Marque true somente se a cliente explicitamente recusar continuar respondendo às perguntas da investigação." },
+        details: { type: "STRING", description: "Outro detalhe relevante dito pela cliente, sem inferir fatos." }
+      }, required: ["order_ref"] }
+    },
+    {
       name: "prepare_payment_promise",
       description: "Prepara, mas NÃO registra, uma promessa para um pedido aberto. Só use depois que a cliente disser quanto e para qual data quer pagar. O sistema pode gerar uma cobrança Pix real. Depois de apresentar valor, data e geração do Pix, pergunte se ela autoriza; só então use confirm_payment_promise.",
       behavior: "NON_BLOCKING",
@@ -474,8 +494,50 @@ async function systemExecute(callState, args) {
   return callMcpTool("sistema_api_alterar", args);
 }
 
+function paymentInvestigationNext(state) {
+  const unknown = new Set(state.unknownFields || []);
+  if (state.registeredPayments?.length && !state.registeredPaymentRelation && !unknown.has("pagamento_registrado")) {
+    const list = state.registeredPayments.map(p => formatMoney(p.amount) + " por " + (p.form || "forma não identificada") + (p.date ? " em " + String(p.date).slice(0, 10) : "")).join("; ");
+    return { field: "registered_payment_relation", question: "Encontrei no sistema " + list + ". Você está falando desse pagamento ou fez outro além dele?" };
+  }
+  if (!state.claimScope && !unknown.has("escopo")) {
+    return { field: "claim_scope", question: "Só pra eu entender direitinho: você está dizendo que quitou o valor todo ou que fez um pagamento parcial?" };
+  }
+  if (!state.paymentMethod && !unknown.has("forma")) {
+    return { field: "payment_method", question: "Você lembra se pagou por Pix, em dinheiro para a vendedora, ou dividiu entre os dois?" };
+  }
+  if (state.paymentMethod === "AMBOS") {
+    const hasPix = Number.isFinite(state.pixAmount) && state.pixAmount > 0;
+    const hasCash = Number.isFinite(state.cashAmount) && state.cashAmount > 0;
+    if ((!hasPix || !hasCash) && !unknown.has("divisao")) {
+      return { field: "split_amounts", question: "Você lembra mais ou menos quanto foi no Pix e quanto entregou em dinheiro?" };
+    }
+  } else if (!(Number.isFinite(state.paymentAmount) && state.paymentAmount > 0) && !unknown.has("valor")) {
+    return { field: "payment_amount", question: "Lembra mais ou menos quanto pagou?" };
+  }
+  if (!state.paymentDate && !unknown.has("data")) {
+    return { field: "payment_date", question: "E em que dia, ou mais ou menos em que semana, você fez esse pagamento?" };
+  }
+  if (!state.paymentRecipient && !unknown.has("recebedor")) {
+    const q = state.paymentMethod === "PIX"
+      ? "Você lembra qual nome apareceu como recebedor do Pix?"
+      : state.paymentMethod === "DINHEIRO"
+        ? "Para qual vendedor você entregou o dinheiro?"
+        : "No Pix, qual nome apareceu como recebedor? E a parte em dinheiro, para qual vendedor você entregou?";
+    return { field: "payment_recipient", question: q };
+  }
+  if (!state.proofStatus && !unknown.has("comprovante")) {
+    return { field: "proof_status", question: "Você tem o comprovante do Pix ou algum recibo? Se tiver, consegue encaminhar pelo WhatsApp oficial do Grupo Top?" };
+  }
+  return null;
+}
+function paymentInvestigationStatus(state) {
+  if (state.clientRefused) return "CUSTOMER_DECLINED";
+  return paymentInvestigationNext(state) ? "COLLECTING" : "READY";
+}
+
 export async function executeVoiceFunction(name, args, callState, services = {}) {
-  if (!callState.test && callState.mcpConnected !== true && !(await mcpConnected())) {
+  if (name !== "update_payment_investigation" && !callState.test && callState.mcpConnected !== true && !(await mcpConnected())) {
     if (name === "get_customer_account" || name === "confirm_called_person") return { ok: false, ...accountUnavailable() };
     return { ok: false, code: "MCP_NOT_CONNECTED", message: "O acesso ao sistema ainda não foi autorizado. Não consulte nem revele valores; ofereça encaminhamento humano." };
   }
@@ -591,6 +653,80 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const rows = await sqlRows(sql, 100);
       return { order_code: order.code, unit: order.unit, plaza: order.plaza, balance: order.balance, items: rows };
     }
+    case "update_payment_investigation": {
+      if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, code: "IDENTITY_REQUIRED", message: "Confirme a identidade e carregue a conta antes de investigar um pagamento." };
+      const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
+      if (!order) return { ok: false, message: "Pedido não encontrado na conta confirmada. Não investigue nem encaminhe outro pedido por aproximação." };
+      if (callState.userTurnEcho || callState.lastSpeaker !== "user" || !callState.lastUserUtteranceAt) {
+        return { ok: false, code: "CUSTOMER_ANSWER_REQUIRED", message: "Aguarde uma resposta real da cliente antes de registrar qualquer informação." };
+      }
+      callState.paymentInvestigations = callState.paymentInvestigations || {};
+      const state = callState.paymentInvestigations[order.ref] || {
+        orderRef: order.ref, orderCode: order.code, startedAt: Date.now(),
+        registeredPayments: callState.accountSummary.data_status?.payments === "ok"
+          ? (callState.accountSummary.recent_payments || []).filter(p => p.order_code === order.code)
+          : [],
+        paymentsStatus: callState.accountSummary.data_status?.payments || "unknown",
+        registeredPaymentRelation: null, claimScope: null, paymentMethod: null,
+        paymentAmount: null, pixAmount: null, cashAmount: null, paymentDate: null,
+        paymentRecipient: null, proofStatus: null, unknownFields: [],
+        evidence: [], clientRefused: false, lastCapturedAt: 0
+      };
+      if (Number(callState.lastUserUtteranceAt) <= Number(state.lastCapturedAt || 0)) {
+        const next = paymentInvestigationNext(state);
+        return { ok: false, code: "NO_NEW_CUSTOMER_ANSWER", status: state.status, next_question: next?.question || null, message: "Ainda não houve uma nova resposta da cliente desde a última pergunta. Não repita a ferramenta nem avance; aguarde a cliente." };
+      }
+      const unknown = new Set(state.unknownFields || []);
+      for (const field of Array.isArray(args.unknown_fields) ? args.unknown_fields : []) unknown.add(String(field));
+      if (args.registered_payment_relation) state.registeredPaymentRelation = String(args.registered_payment_relation).toUpperCase();
+      if (args.claim_scope) state.claimScope = String(args.claim_scope).toUpperCase();
+      if (args.payment_method) state.paymentMethod = String(args.payment_method).toUpperCase();
+      if (Number.isFinite(Number(args.payment_amount)) && Number(args.payment_amount) > 0) state.paymentAmount = Number(args.payment_amount);
+      if (Number.isFinite(Number(args.pix_amount)) && Number(args.pix_amount) > 0) state.pixAmount = Number(args.pix_amount);
+      if (Number.isFinite(Number(args.cash_amount)) && Number(args.cash_amount) > 0) state.cashAmount = Number(args.cash_amount);
+      if (args.payment_date) state.paymentDate = String(args.payment_date).replace(/[\\r\\n]+/g, " ").slice(0, 80);
+      if (args.payment_recipient) state.paymentRecipient = String(args.payment_recipient).replace(/[\\r\\n]+/g, " ").slice(0, 120);
+      if (args.proof_status) state.proofStatus = String(args.proof_status).toUpperCase();
+      if (args.details) state.details = String(args.details).replace(/[\\r\\n]+/g, " ").slice(0, 300);
+      if (args.client_refused === true) {
+        state.clientRefused = true;
+        for (const field of ["pagamento_registrado", "escopo", "forma", "valor", "divisao", "data", "recebedor", "comprovante"]) unknown.add(field);
+      }
+      state.unknownFields = [...unknown];
+      if (state.paymentMethod === "AMBOS" && state.pixAmount && state.cashAmount && !state.paymentAmount) state.paymentAmount = Number((state.pixAmount + state.cashAmount).toFixed(2));
+      state.lastCapturedAt = Number(callState.lastUserUtteranceAt);
+      const quote = String(callState.lastUserUtterance || "").slice(0, 300);
+      if (quote && state.evidence[state.evidence.length - 1]?.quote !== quote) {
+        state.evidence.push({ quote, at: new Date(state.lastCapturedAt).toISOString() });
+        state.evidence = state.evidence.slice(-8);
+      }
+      state.status = paymentInvestigationStatus(state);
+      state.nextQuestion = paymentInvestigationNext(state)?.question || null;
+      callState.paymentInvestigations[order.ref] = state;
+      callState.paymentInvestigation = state;
+      callState.paymentClaimDetected = true;
+      const registered = state.registeredPayments.map(p => ({ amount: formatMoney(p.amount), form: p.form, date: p.date }));
+      return {
+        ok: true, order_code: order.code, status: state.status,
+        ready_for_review: state.status !== "COLLECTING",
+        registered_payments_status: state.paymentsStatus,
+        registered_payments: registered,
+        missing_fields: state.nextQuestion ? [paymentInvestigationNext(state).field] : [],
+        next_question: state.nextQuestion,
+        payment_investigation: {
+          claim_scope: state.claimScope, payment_method: state.paymentMethod,
+          payment_amount: state.paymentAmount, pix_amount: state.pixAmount,
+          cash_amount: state.cashAmount, payment_date: state.paymentDate,
+          payment_recipient: state.paymentRecipient, proof_status: state.proofStatus,
+          customer_refused: state.clientRefused
+        },
+        message: state.status === "READY"
+          ? "A investigação inicial está completa. Explique o que foi relatado, não conclua que o pagamento ocorreu sem comprovante/conciliação e, se a divergência continuar, prepare o encaminhamento ao gerente com todos os dados."
+          : state.status === "CUSTOMER_DECLINED"
+            ? "A cliente recusou informar mais detalhes. Não pressione. Registre o que foi informado e, se ela autorizar, encaminhe para análise humana indicando claramente os campos não informados."
+            : "Continue a investigação com UMA pergunta por vez. Faça agora a pergunta indicada em next_question. Não encaminhe ao gerente ainda e não peça novo pagamento.";
+      };
+    }
     case "prepare_payment_promise": {
       if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
       if (!promisesOn(callState)) return { ok: false, disabled: true, message: "O registro automático de promessa está desligado neste piloto. Não diga que registrou. Repita o valor e a data que a pessoa propôs e pergunte se pode passar ao gerente da unidade para registrar (prepare_human_escalation com reason \"promessa de pagamento\" e o valor e a data no resumo)." };
@@ -663,6 +799,14 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       const customer = callState.verifiedCustomer;
       if (!customer) return { ok: false, message: "Confirme a identidade antes de encaminhar dados do cadastro." };
       const order = args.order_ref ? callState.accountSummary?.orders.find(o => o.ref === args.order_ref) : null;
+      if (callState.paymentClaimDetected) {
+        const investigation = order ? callState.paymentInvestigations?.[order.ref] : null;
+        if (!investigation || !["READY", "CUSTOMER_DECLINED"].includes(investigation.status)) {
+          const next = investigation?.nextQuestion || "Comece chamando update_payment_investigation para este pedido. Ela vai comparar os pagamentos já registrados e devolver a próxima pergunta.";
+          return { ok: false, code: "PAYMENT_INVESTIGATION_REQUIRED", next_question: next, message: "A cliente afirmou que já pagou. É obrigatório investigar antes de encaminhar. NÃO prepare o envio ao gerente ainda. Chame update_payment_investigation e siga uma pergunta por vez." };
+        }
+      }
+      const paymentInvestigation = order ? callState.paymentInvestigations?.[order.ref] : null;
       const unitId = order?.unit_id || customer.units?.[0]?.id;
       if (!unitId) return { ok: false, message: "Não consegui identificar a unidade responsável. Encaminhe manualmente." };
       const managerResult = callState.test ? { result: [{ id: "dddddddd-0000-4000-8000-000000000001" }] } : await callMcpTool("sistema_api_consultar", {
@@ -688,6 +832,26 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (args.proposal_first_payment_date) proposalLines.push("Primeiro pagamento proposto: " + cleanProposalText(args.proposal_first_payment_date, 30));
       if (args.proposal_final_payment_date) proposalLines.push("Quitação total pretendida: " + cleanProposalText(args.proposal_final_payment_date, 30));
       if (args.proposal_payment_method) proposalLines.push("Forma de pagamento preferida: " + cleanProposalText(args.proposal_payment_method, 40));
+      const paymentLines = [];
+      if (paymentInvestigation) {
+        const pi = paymentInvestigation;
+        paymentLines.push("INVESTIGAÇÃO DE PAGAMENTO — relato da cliente, ainda não é comprovação:");
+        paymentLines.push("Situação da alegação: " + (pi.status === "CUSTOMER_DECLINED" ? "cliente recusou informar os demais detalhes" : "dados iniciais coletados; requer conciliação"));
+        if (pi.registeredPayments?.length) paymentLines.push("Pagamentos já registrados no pedido: " + pi.registeredPayments.map(p => formatMoney(p.amount) + " / " + (p.form || "forma não identificada") + (p.date ? " / " + String(p.date).slice(0, 10) : "")).join("; "));
+        else if (pi.paymentsStatus !== "ok") paymentLines.push("Consulta de pagamentos: indisponível/incompleta; não foi possível confirmar a lista.");
+        if (pi.registeredPaymentRelation) paymentLines.push("Relação com pagamento já registrado: " + pi.registeredPaymentRelation);
+        if (pi.claimScope) paymentLines.push("A cliente afirma: " + pi.claimScope);
+        if (pi.paymentMethod) paymentLines.push("Forma informada: " + pi.paymentMethod);
+        if (pi.paymentAmount) paymentLines.push("Valor total informado: " + formatMoney(pi.paymentAmount));
+        if (pi.pixAmount) paymentLines.push("Valor Pix informado: " + formatMoney(pi.pixAmount));
+        if (pi.cashAmount) paymentLines.push("Valor em dinheiro informado: " + formatMoney(pi.cashAmount));
+        if (pi.paymentDate) paymentLines.push("Data/período informado: " + pi.paymentDate);
+        if (pi.paymentRecipient) paymentLines.push("Recebedor informado: " + cleanProposalText(pi.paymentRecipient, 120));
+        if (pi.proofStatus) paymentLines.push("Comprovante/recibo: " + pi.proofStatus);
+        if (pi.details) paymentLines.push("Detalhes adicionais: " + cleanProposalText(pi.details, 300));
+        if (pi.unknownFields?.length) paymentLines.push("Informações não lembradas/não informadas: " + pi.unknownFields.join(", "));
+        if (pi.evidence?.length) paymentLines.push("Fal falas relevantes da cliente: " + pi.evidence.map(e => cleanProposalText(e.quote, 180)).join(" | ").slice(0, 700));
+      }
       const message = [
         "ATENDIMENTO POR VOZ - Grupo Top",
         "Cliente: " + customer.name,
@@ -696,7 +860,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         "Relato da cliente: " + String(args.summary || "").slice(0, 650),
         proposalLines.length ? "PROPOSTA DA CLIENTE — NÃO APROVADA; requer avaliação humana:" : "",
         ...proposalLines,
-        "Solicitação: avaliar as condições propostas e entrar em contato com a cliente. Não considerar a cobrança resolvida nem o parcelamento aprovado."
+        ...paymentLines,
+        "Solicitação: conferir os pagamentos e evidências informados pela cliente antes de retomar a cobrança. Não considerar a dívida quitada nem o pagamento comprovado sem conciliação."
       ].filter(Boolean).join("\\n");
       const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
       const p = await systemPreview(callState, {

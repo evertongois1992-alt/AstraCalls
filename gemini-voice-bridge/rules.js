@@ -119,7 +119,7 @@ const SPEECH_RULES = [
 ];
 const CLAIMS = [
   { id: "promise_claim", re: /\b(registrei|ficou registrad|esta registrad|promessa (foi )?registrad|ja gerei o pix|pix (foi )?gerado|ja mandei o pix)\b/, flag: "promiseExecuted", fix: "a promessa NÃO foi registrada pelo sistema; não diga que foi" },
-  { id: "escalation_claim", re: /\b(ja encaminhei|foi encaminhad|encaminhei para o gerente|ja passei para o gerente|o gerente ja recebeu)\b/, flag: "escalationSent", fix: "o encaminhamento NÃO foi confirmado pelo sistema; não diga que foi" }
+  { id: "escalation_claim", re: /\b(ja encaminhei|foi encaminhad|encaminhei para o gerente|ja passei para o gerente|o gerente ja recebeu|vou encaminhar|vou passar para o gerente|vou enviar para o gerente|vou registrar o envio|caso ja esta com o gerente|o gerente vai entrar em contato)\b/, flag: "escalationSent", fix: "o encaminhamento ainda NÃO foi confirmado pelo sistema; não diga nem prometa que foi enviado antes do sucesso da ferramenta" }
 ];
 export function checkModelSpeech(text, callState) {
   const t = norm(text);
@@ -175,6 +175,12 @@ export function appendUserTranscript(callState, piece, now = Date.now()) {
   callState.userTurnEcho = false;
   callState.lastUserUtterance = callState.userTurnText;
   callState.lastUserUtteranceAt = now;
+  // Marca uma alegação de pagamento feita pela própria cliente. A escalada fica bloqueada
+  // até que o fluxo estruturado de investigação reúna os dados ou a cliente recuse informar.
+  const customerText = norm(callState.userTurnText);
+  if (/\b(ja paguei|paguei|ja esta pago|esta pago|ja quitei|quitei|fiz (um )?pix|passei (um )?pix|transferi|depositei|entreguei (o )?dinheiro|dei (o )?dinheiro|paguei uma parte|paguei metade|o vendedor recebeu)\b/.test(customerText)) {
+    callState.paymentClaimDetected = true;
+  }
 }
 export function appendModelTranscript(callState, piece, now = Date.now()) {
   if (callState.lastSpeaker !== "model") callState.modelTurnText = "";
