@@ -436,10 +436,12 @@ async function accountFor(customer, callState) {
 // novamente antes da primeira terminar ou se a consulta falhar.
 async function checkedAccount(customer, callState) {
   if (callState.preloadedAccount && callState.preloadedAccountCustomerId === customer.id
-      && Date.now() <= Number(callState.preloadedAccountExpiresAt || 0)) {
-    callState.accountSummary = callState.preloadedAccount?.data_status?.orders === "ok" ? callState.preloadedAccount : null;
+      && Date.now() <= Number(callState.preloadedAccountExpiresAt || 0)
+      && callState.preloadedAccount?.data_status?.orders === "ok") {
+    callState.accountSummary = callState.preloadedAccount;
     return callState.accountSummary;
   }
+  // Se a preparação falhou ou expirou, faça uma consulta excepcional em vez de usar dados incompletos.
   if (callState.accountLookup?.customer !== customer) {
     callState.accountLookup = {
       customer,
