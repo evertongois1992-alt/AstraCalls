@@ -295,7 +295,14 @@ test("alegação de pagamento: bloqueia encaminhamento até investigar forma, va
   say(st, "Eu já paguei essa nota");
   let blocked = await vt.executeVoiceFunction("prepare_human_escalation", { order_ref: "P1", reason: "pagamento não localizado", summary: "Cliente afirma que já pagou." }, st);
   assert.equal(blocked.code, "PAYMENT_INVESTIGATION_REQUIRED");
+  st.lastSpeaker = "model";
+  st.lastValidUserTurn = 1;
   let r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", claim_scope: "TOTAL" }, st);
+  assert.equal(r.ok, true);
+  const duplicate = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", claim_scope: "PARCIAL" }, st);
+  assert.equal(duplicate.code, "NO_NEW_CUSTOMER_ANSWER");
+  assert.equal(st.paymentInvestigations.P1.claimScope, "TOTAL");
+  delete st.lastValidUserTurn;
   assert.match(r.next_question, /50,00/);
   say(st, "Esse Pix de 50 foi um pagamento, mas fiz outro em dinheiro");
   r = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", registered_payment_relation: "ADICIONAL", payment_method: "AMBOS", pix_amount: 50, cash_amount: 130 }, st);
@@ -441,4 +448,25 @@ test("saída: contexto preparado antes da ligação evita nova consulta ao MCP a
   const account = await vt.executeVoiceFunction("get_customer_account", {}, st);
   assert.equal(account.total_collectible, 180);
   assert.equal(calls.length, before, "a conta preparada deve ser reutilizada sem nova consulta SQL");
+});
+
+test("investigação recusa eco e fala antiga, aceita fala válida durante resposta do modelo", async () => {
+  const st = outbound();
+  st.test = { scenario: "promessa_vencida", promisesEnabled: false };
+  st.verifiedCustomer = { id: CLIENT, name: target.name, units: target.units };
+  st.accountSummary = { orders: [{ ref: "P1", id: ORDER, code: "PD-TESTE", unit_id: UNIT, unit: "Polo Teste" }], data_status: { payments: "ok" }, recent_payments: [] };
+  say(st, "Paguei tudo por Pix");
+  st.userTurnEcho = true;
+  assert.equal((await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1" }, st)).code, "CUSTOMER_ANSWER_REQUIRED");
+  st.userTurnEcho = false;
+  st.lastUserUtteranceAt = Date.now() - 60000;
+  assert.equal((await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1" }, st)).code, "CUSTOMER_ANSWER_REQUIRED");
+  say(st, "Paguei tudo por Pix");
+  st.lastValidUserTurn = 2;
+  st.lastSpeaker = "model";
+  const result = await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", claim_scope: "TOTAL", payment_method: "PIX" }, st);
+  assert.equal(result.ok, true);
+  assert.equal(result.payment_investigation.payment_method, "PIX");
+  st.lastUserUtteranceAt += 100;
+  assert.equal((await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", payment_method: "DINHEIRO" }, st)).code, "NO_NEW_CUSTOMER_ANSWER");
 });

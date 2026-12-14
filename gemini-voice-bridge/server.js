@@ -8,7 +8,7 @@ import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } fro
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
 import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech, allowedPaymentOptions } from "./rules.js";
-import { pcmLooksLikeSpeech, expectsCustomerReply, silenceNudgeInstruction } from "./conversation-control.js";
+import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling } from "./conversation-control.js";
 import { createCapacity } from "./capacity.js";
 import { parseTestPhones, isTestPhone, maskPhone, listScenarios, planTestOutbound } from "./test-mode.js";
 
@@ -110,47 +110,32 @@ async function sendWhatsAppText(phone, text) {
     body: JSON.stringify({ to: digits(phone), text })
   });
 }
-function clearSilenceNudge(callState, resetCount = false) {
-  if (callState?.silenceNudgeTimer) clearTimeout(callState.silenceNudgeTimer);
-  if (callState) callState.silenceNudgeTimer = null;
-  if (resetCount && callState) callState.silenceNudges = 0;
-}
-function markUserActivity(callState) {
-  clearSilenceNudge(callState, true);
-  callState.modelTurnCompleteAt = 0;
-  callState.modelTurnNeedsReply = false;
-  callState.lastUserVoiceAt = Date.now();
+function markUserActivity(callState, confirmedTurn = null) {
+  const now = Date.now();
+  callState.lastUserVoiceAt = now;
   callState.firstResponseAudioLogged = false;
+  if (confirmedTurn !== null) callState.turnGate.observeCustomerTurn(confirmedTurn, now);
+  else callState.turnGate.observeActivity(now);
 }
-function scheduleSilenceNudge(callId, gemini, callState, delayMs) {
-  if (callState.silenceNudgeTimer || callState.outcome || active.get(callId)?.hangupScheduled) return;
-  callState.silenceNudgeTimer = setTimeout(() => {
-    callState.silenceNudgeTimer = null;
-    const state = active.get(callId);
-    if (!state || state.closed || state.hangupScheduled || callState.outcome) return;
-    const lastActivity = Math.max(callState.lastUserVoiceAt || 0, callState.lastUserUtteranceAt || 0);
-    if (Date.now() - lastActivity < 900) {
-      scheduleSilenceNudge(callId, gemini, callState, 500);
-      return;
-    }
-    const number = (callState.silenceNudges || 0) + 1;
-    if (number > 2) return;
-    callState.silenceNudges = number;
-    callState.modelTurnNeedsReply = false;
-    try {
-      gemini.sendRealtimeInput({ text: silenceNudgeInstruction(number) });
-      console.log("Retomada automática após silêncio:", number, "chamada", callId);
-    } catch (err) {
-      console.warn("Falha ao retomar conversa após silêncio:", String(err.message || err).slice(0, 180));
-    }
-  }, delayMs).unref();
+function sendInvestigationResult(gemini, callState, turn, item) {
+  if (callState.closed || callState.cancelledToolIds.has(item.id)) return;
+  const scheduling = investigationScheduling(turn, callState.turnGate.current, item.response.code);
+  if (scheduling === "WHEN_IDLE") callState.turnGate.begin();
+  gemini.sendToolResponse({ functionResponses: [{ ...item, scheduling }] });
+}
+function flushInvestigationResults(gemini, callState, turn) {
+  if (!turn?.completed) return;
+  for (const item of turn.deferred.splice(0)) {
+    try { sendInvestigationResult(gemini, callState, turn, item); }
+    catch (err) { console.warn("Falha ao devolver investigação:", String(err.message || err).slice(0, 180)); }
+  }
 }
 // Desliga a chamada depois que a despedida terminou de tocar (fila de áudio vazia por ~1s).
 function scheduleHangup(callId, reason) {
   const s = active.get(callId);
   if (!s || s.hangupScheduled) return;
   s.hangupScheduled = true;
-  clearSilenceNudge(s.callState);
+  s.callState.turnGate.close();
   const startedAt = Date.now();
   const tick = setInterval(async () => {
     const st = active.get(callId);
@@ -179,8 +164,11 @@ function finishGuardedCall(callId, callState, outcome, code) {
   console.log("Encerramento protegido:", callId, code);
   scheduleHangup(callId, outcome);
 }
-async function dispatchToolCall(callId, gemini, callState, fc) {
+async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
   if (active.get(callId)?.hangupScheduled || active.get(callId)?.callState !== callState) return;
+  if (fc.id && callState.seenToolIds.has(fc.id)) return;
+  if (fc.id) callState.seenToolIds.add(fc.id);
+  callState.turnGate.pendingTools++;
   try {
     const args = typeof fc.args === "string" ? JSON.parse(fc.args) : (fc.args || {});
     if (fc.name === "end_call") {
@@ -211,6 +199,13 @@ async function dispatchToolCall(callId, gemini, callState, fc) {
         }
       }, 25000).unref();
     }
+    if (fc.name === "update_payment_investigation") {
+      const item = { id: fc.id, name: fc.name, response };
+      if (sourceTurn?.completed || !sourceTurn || sourceTurn !== callState.turnGate.current) {
+        sendInvestigationResult(gemini, callState, sourceTurn, item);
+      } else sourceTurn.deferred.push(item);
+      return;
+    }
     // Campo da resposta da API, não parte do conteúdo que o modelo recebe.
     const scheduling = NON_BLOCKING_TOOLS.has(fc.name) ? { scheduling: silent ? "SILENT" : "WHEN_IDLE" } : {};
     try {
@@ -222,10 +217,15 @@ async function dispatchToolCall(callId, gemini, callState, fc) {
     const state = active.get(callId);
     if (state?.hangupScheduled || state?.callState !== callState) return;
     console.error("Falha na ferramenta de voz:", fc.name, String(err.message || err).slice(0, 250));
-    gemini.sendToolResponse({ functionResponses: [{
-      id: fc.id, name: fc.name,
+    const item = { id: fc.id, name: fc.name,
       response: { ok: false, message: "Não consegui consultar o sistema agora. Não invente dados; ofereça encaminhamento humano ou peça para tentar novamente." }
-    }] });
+    };
+    if (fc.name === "update_payment_investigation") {
+      if (sourceTurn?.completed || !sourceTurn || sourceTurn !== callState.turnGate.current) sendInvestigationResult(gemini, callState, sourceTurn, item);
+      else sourceTurn.deferred.push(item);
+    } else gemini.sendToolResponse({ functionResponses: [item] });
+  } finally {
+    callState.turnGate.pendingTools = Math.max(0, callState.turnGate.pendingTools - 1);
   }
 }
 async function runCall(callId, meta = {}) {
@@ -249,11 +249,9 @@ async function runCall(callId, meta = {}) {
     preloadedAccount: target?.preparedAccount || null,
     preloadedAccountCustomerId: target?.id || null,
     preloadedAccountExpiresAt: target?.preparedAt ? target.preparedAt + 10 * 60 * 1000 : 0,
-    silenceNudgeTimer: null,
-    silenceNudges: 0,
-    modelTurnCompleteAt: 0,
-    modelTurnNeedsReply: false,
-    currentModelResponse: "",
+    turnGate: new ConversationTurnGate({ firstMs: SILENCE_NUDGE_FIRST_MS, secondMs: SILENCE_NUDGE_SECOND_MS }),
+    seenToolIds: new Set(),
+    cancelledToolIds: new Set(),
     lastAssistantPlaybackAt: 0,
     lastUserVoiceAt: 0,
     firstResponseAudioLogged: false
@@ -282,7 +280,7 @@ async function runCall(callId, meta = {}) {
           const echoBefore = callState.echoCount || 0;
           appendUserTranscript(callState, message.serverContent.inputTranscription.text);
           if (!callState.userTurnEcho) {
-            markUserActivity(callState);
+            markUserActivity(callState, callState.lastValidUserTurn);
           }
           if ((callState.echoCount || 0) > echoBefore) console.warn("Eco provável descartado (a voz da IA voltou pela linha), chamada", callId);
         }
@@ -290,23 +288,21 @@ async function runCall(callId, meta = {}) {
           if (callState.test && callState.lastSpeaker === "user" && callState.userTurnText) console.log("[TESTE] Pessoa" + (callState.userTurnEcho ? " (eco)" : "") + ":", callState.userTurnText);
           // Vigia do que a IA falou: desconto, parcelamento, ameaça ou "registrei" sem sucesso do sistema.
           const said = appendModelTranscript(callState, message.serverContent.outputTranscription.text);
-          callState.currentModelResponse = (callState.currentModelResponse || "") + message.serverContent.outputTranscription.text;
-          if (callState.modelTurnCompleteAt) callState.modelTurnNeedsReply = expectsCustomerReply(callState.currentModelResponse);
+          callState.turnGate.observeText(message.serverContent.outputTranscription.text);
           for (const v of checkModelSpeech(said, callState)) {
             console.warn("Regra de fala acionada:", v.id, "chamada", callId);
-            try { gemini.sendRealtimeInput({ text: v.correction }); } catch {}
+            callState.turnGate.queueCorrection(v.id, v.correction);
           }
         }
         if (message.serverContent?.interrupted) {
-          clearSilenceNudge(callState, true);
-          callState.modelTurnCompleteAt = 0;
-          callState.modelTurnNeedsReply = false;
+          callState.turnGate.interrupt();
           playout.interrupt();
         }
         const parts = message.serverContent?.modelTurn?.parts || [];
         for (const part of parts) {
           const data = part.inlineData?.data;
           if (data && (!part.inlineData.mimeType || part.inlineData.mimeType.startsWith("audio/pcm"))) {
+            callState.turnGate.observeAudio();
             playout.push(Buffer.from(data, "base64"));
             callState.lastAudioAt = Date.now();
             if (!callState.firstResponseAudioLogged && callState.lastUserVoiceAt) {
@@ -315,15 +311,16 @@ async function runCall(callId, meta = {}) {
             }
           }
         }
-        if (message.serverContent?.turnComplete || message.serverContent?.generationComplete) {
-          callState.modelTurnNeedsReply = expectsCustomerReply(callState.currentModelResponse);
-          callState.currentModelResponse = "";
-          callState.modelTurnCompleteAt = Date.now();
-          playout.finish();
-        }
+        for (const id of message.toolCallCancellation?.ids || []) callState.cancelledToolIds.add(id);
         const calls = message.toolCall?.functionCalls || [];
-        if (calls.length) clearSilenceNudge(callState);
-        for (const fc of calls) void dispatchToolCall(callId, gemini, callState, fc);
+        const sourceTurn = calls.length ? callState.turnGate.begin() : null;
+        for (const fc of calls) void dispatchToolCall(callId, gemini, callState, fc, sourceTurn);
+        if (message.serverContent?.generationComplete && !playout.finished) playout.finish();
+        if (message.serverContent?.turnComplete) {
+          if (!playout.finished) playout.finish();
+          const done = callState.turnGate.complete();
+          flushInvestigationResults(gemini, callState, done);
+        }
       },
       onerror: (err) => console.error("Gemini Live:", err.message || err),
       onclose: (event) => console.log("Gemini Live encerrado:", event?.reason || event?.code)
@@ -345,12 +342,21 @@ async function runCall(callId, meta = {}) {
       if (frame) {
         astra.send(frame, { binary: true });
         callState.lastAssistantPlaybackAt = Date.now();
-      } else if (callState.modelTurnCompleteAt && playout.finished && playout.queue.length === 0) {
-        callState.modelTurnCompleteAt = 0;
-        if (callState.silenceNudges === 1) scheduleSilenceNudge(callId, gemini, callState, SILENCE_NUDGE_SECOND_MS);
-        else if (callState.silenceNudges === 0 && callState.modelTurnNeedsReply) scheduleSilenceNudge(callId, gemini, callState, SILENCE_NUDGE_FIRST_MS);
+      } else if (!state.hangupScheduled && !callState.outcome) {
+        const action = callState.turnGate.takeAction({
+          drained: playout.finished && !playout.playing && playout.queue.length === 0 && astra.bufferedAmount === 0,
+          lastPlaybackAt: callState.lastAssistantPlaybackAt
+        });
+        if (action) {
+          try {
+            gemini.sendRealtimeInput({ text: action.text });
+            if (action.kind === "nudge") console.log("Retomada automática após silêncio:", action.number, "chamada", callId);
+            else console.log("Correção de fala aplicada entre turnos:", callId);
+          } catch (err) { console.warn("Falha no controle de conversa:", String(err.message || err).slice(0, 180)); }
+        }
       }
     }, FRAME_MS);
+    callState.turnGate.begin();
     gemini.sendRealtimeInput({ text: buildOpening({ meta: callState.meta, target }) });
   });
   astra.on("message", (data, isBinary) => {
@@ -381,7 +387,7 @@ function closeCall(id) {
   console.log("PCM playout stats:", JSON.stringify(s.playout.stats));
   const cs = s.callState;
   cs.closed = true;
-  clearSilenceNudge(cs);
+  cs.turnGate.close();
   clearTimeout(cs.identityDeadline);
   if (cs.test) {
     if (cs.lastSpeaker === "model" && cs.modelTurnText) console.log("[TESTE] IA:", cs.modelTurnText);

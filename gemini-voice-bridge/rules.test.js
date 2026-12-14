@@ -70,7 +70,8 @@ test("vigia da fala: desconto, parcelamento, ameaça e 'registrei' sem sucesso",
   assert.deepEqual(checkModelSpeech("dá pra dividir em três vezes", st).map(v => v.id), ["installments"]);
   assert.deepEqual(checkModelSpeech("senão vai pro Serasa", st).map(v => v.id), ["threat"]);
   assert.deepEqual(checkModelSpeech("Pronto, registrei a sua promessa", st).map(v => v.id), ["promise_claim"]);
-  assert.deepEqual(checkModelSpeech("Vou encaminhar para o gerente", st).map(v => v.id), ["escalation_claim"]);
+  assert.deepEqual(checkModelSpeech("Posso encaminhar para o gerente?", st), []);
+  assert.deepEqual(checkModelSpeech("Já encaminhei para o gerente", st).map(v => v.id), ["escalation_claim"]);
   const ok = { promiseExecuted: true, escalationSent: true };
   assert.deepEqual(checkModelSpeech("Pronto, registrei a sua promessa e já encaminhei para o gerente", ok), []);
   assert.deepEqual(checkModelSpeech("Entendi, vou conferir as duas partes separadamente", {}), []);
@@ -117,4 +118,20 @@ test("eco: a voz da IA voltando pela linha não vale como resposta da cliente", 
   appendModelTranscript(st, "vamos combinar a data", 9000);
   appendUserTranscript(st, "vamos combinar a data então", 30000);
   assert.equal(st.lastUserUtterance, "vamos combinar a data então");
+});
+
+test("recusa de parcelamento não interrompe; oferta continua bloqueada", () => {
+  assert.deepEqual(checkModelSpeech("Infelizmente, o sistema não permite parcelamento.", {}), []);
+  assert.deepEqual(checkModelSpeech("Não posso parcelar, mas posso encaminhar para análise.", {}), []);
+  assert.deepEqual(checkModelSpeech("Não posso dar desconto, mas posso parcelar em duas vezes", {}).map(v => v.id), ["discount", "installments"]);
+  assert.deepEqual(checkModelSpeech("Posso parcelar em duas vezes", {}).map(v => v.id), ["installments"]);
+});
+test("fala do modelo não apaga a última fala válida do cliente", () => {
+  const st = {};
+  appendUserTranscript(st, "Paguei metade em dinheiro", 1000);
+  const turn = st.lastValidUserTurn;
+  appendModelTranscript(st, "Entendi.", 1100);
+  assert.equal(st.lastValidUserTurn, turn);
+  assert.equal(st.lastUserUtterance, "Paguei metade em dinheiro");
+  assert.equal(st.lastUserUtteranceAt, 1000);
 });

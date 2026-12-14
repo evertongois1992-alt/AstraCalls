@@ -381,8 +381,8 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "update_payment_investigation",
-      description: "Use OBRIGATORIAMENTE quando a cliente disser que já pagou, pagou uma parte ou que o saldo não considera um pagamento. Comece logo após a alegação e chame novamente depois de cada resposta da cliente. A ferramenta conduz uma pergunta por vez: compara pagamentos já registrados para o pedido e pergunta se é aquele ou outro; depois coleta se quitou tudo ou parte, forma, valores, data aproximada, quem recebeu/beneficiário e comprovante. Informe somente o que a cliente realmente disse. Se ela não souber, use unknown_fields; se recusar responder, use client_refused=true. Siga next_question até ready_for_review=true. NÃO encaminhe ao gerente antes disso, salvo recusa explícita da cliente.",
-      behavior: "BLOCKING",
+      description: "Use OBRIGATORIAMENTE quando a cliente disser que já pagou, pagou uma parte ou que o saldo não considera um pagamento. Chame ANTES de formular a próxima pergunta, uma única vez por resposta real da cliente. Aguarde o resultado. Se já falou uma pergunta, não repita ao receber o resultado. A ferramenta conduz uma pergunta por vez: compara pagamentos já registrados para o pedido e pergunta se é aquele ou outro; depois coleta se quitou tudo ou parte, forma, valores, data aproximada, quem recebeu/beneficiário e comprovante. Informe somente o que a cliente realmente disse. Se ela não souber, use unknown_fields; se recusar responder, use client_refused=true. Siga next_question até ready_for_review=true. NÃO encaminhe ao gerente antes disso, salvo recusa explícita da cliente.",
+      behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {
         order_ref: { type: "STRING", description: "Referência do pedido em discussão, por exemplo P1." },
         registered_payment_relation: { type: "STRING", enum: ["MESMO", "ADICIONAL", "OUTRO", "NAO_LEMBRA"], description: "Se o pagamento já encontrado no sistema é o que a cliente está mencionando, se ela fez outro além dele ou se não lembra." },
@@ -657,7 +657,12 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, code: "IDENTITY_REQUIRED", message: "Confirme a identidade e carregue a conta antes de investigar um pagamento." };
       const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
       if (!order) return { ok: false, message: "Pedido não encontrado na conta confirmada. Não investigue nem encaminhe outro pedido por aproximação." };
-      if (callState.userTurnEcho || callState.lastSpeaker !== "user" || !callState.lastUserUtteranceAt) {
+      const evidenceAt = Number(callState.lastUserUtteranceAt || 0);
+      const evidenceTurn = Number.isInteger(callState.lastValidUserTurn) ? callState.lastValidUserTurn : null;
+      // Transcription and model generation have independent ordering. Keep
+      // the last accepted non-echo customer evidence, even during model speech.
+      if (callState.userTurnEcho || !String(callState.lastUserUtterance || "").trim()
+          || !Number.isFinite(evidenceAt) || evidenceAt <= 0 || Date.now() - evidenceAt > 45000) {
         return { ok: false, code: "CUSTOMER_ANSWER_REQUIRED", message: "Aguarde uma resposta real da cliente antes de registrar qualquer informação." };
       }
       callState.paymentInvestigations = callState.paymentInvestigations || {};
@@ -670,9 +675,10 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         registeredPaymentRelation: null, claimScope: null, paymentMethod: null,
         paymentAmount: null, pixAmount: null, cashAmount: null, paymentDate: null,
         paymentRecipient: null, proofStatus: null, unknownFields: [],
-        evidence: [], clientRefused: false, lastCapturedAt: 0
+        evidence: [], clientRefused: false, lastCapturedAt: 0, lastCapturedTurn: null
       };
-      if (Number(callState.lastUserUtteranceAt) <= Number(state.lastCapturedAt || 0)) {
+      if (evidenceAt <= Number(state.lastCapturedAt || 0)
+          || (evidenceTurn !== null && state.lastCapturedTurn === evidenceTurn)) {
         const next = paymentInvestigationNext(state);
         return { ok: false, code: "NO_NEW_CUSTOMER_ANSWER", status: state.status, next_question: next?.question || null, message: "Ainda não houve uma nova resposta da cliente desde a última pergunta. Não repita a ferramenta nem avance; aguarde a cliente." };
       }
@@ -694,7 +700,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       }
       state.unknownFields = [...unknown];
       if (state.paymentMethod === "AMBOS" && state.pixAmount && state.cashAmount && !state.paymentAmount) state.paymentAmount = Number((state.pixAmount + state.cashAmount).toFixed(2));
-      state.lastCapturedAt = Number(callState.lastUserUtteranceAt);
+      state.lastCapturedAt = evidenceAt;
+      state.lastCapturedTurn = evidenceTurn;
       const quote = String(callState.lastUserUtterance || "").slice(0, 300);
       if (quote && state.evidence[state.evidence.length - 1]?.quote !== quote) {
         state.evidence.push({ quote, at: new Date(state.lastCapturedAt).toISOString() });
@@ -850,7 +857,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         if (pi.proofStatus) paymentLines.push("Comprovante/recibo: " + pi.proofStatus);
         if (pi.details) paymentLines.push("Detalhes adicionais: " + cleanProposalText(pi.details, 300));
         if (pi.unknownFields?.length) paymentLines.push("Informações não lembradas/não informadas: " + pi.unknownFields.join(", "));
-        if (pi.evidence?.length) paymentLines.push("Fal falas relevantes da cliente: " + pi.evidence.map(e => cleanProposalText(e.quote, 180)).join(" | ").slice(0, 700));
+        if (pi.evidence?.length) paymentLines.push("Falas relevantes da cliente: " + pi.evidence.map(e => cleanProposalText(e.quote, 180)).join(" | ").slice(0, 700));
       }
       const message = [
         "ATENDIMENTO POR VOZ - Grupo Top",
@@ -862,7 +869,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         ...proposalLines,
         ...paymentLines,
         "Solicitação: conferir os pagamentos e evidências informados pela cliente antes de retomar a cobrança. Não considerar a dívida quitada nem o pagamento comprovado sem conciliação."
-      ].filter(Boolean).join("\\n");
+      ].filter(Boolean).join("\n");
       const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
       const p = await systemPreview(callState, {
         metodo: "POST", caminho: "/desk/gerencia/enviar", corpo: body,

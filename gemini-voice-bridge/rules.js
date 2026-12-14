@@ -119,7 +119,7 @@ const SPEECH_RULES = [
 ];
 const CLAIMS = [
   { id: "promise_claim", re: /\b(registrei|ficou registrad|esta registrad|promessa (foi )?registrad|ja gerei o pix|pix (foi )?gerado|ja mandei o pix)\b/, flag: "promiseExecuted", fix: "a promessa NÃO foi registrada pelo sistema; não diga que foi" },
-  { id: "escalation_claim", re: /\b(ja encaminhei|foi encaminhad|encaminhei para o gerente|ja passei para o gerente|o gerente ja recebeu|vou encaminhar|vou passar para o gerente|vou enviar para o gerente|vou registrar o envio|caso ja esta com o gerente|o gerente vai entrar em contato)\b/, flag: "escalationSent", fix: "o encaminhamento ainda NÃO foi confirmado pelo sistema; não diga nem prometa que foi enviado antes do sucesso da ferramenta" }
+  { id: "escalation_claim", re: /\b(ja encaminhei|foi encaminhad[oa]|encaminhei para o gerente|ja passei para o gerente|o gerente ja recebeu|caso ja esta com o gerente|o gerente vai entrar em contato)\b/, flag: "escalationSent", fix: "o encaminhamento ainda NÃO foi confirmado pelo sistema; não diga que foi enviado antes do sucesso da ferramenta" }
 ];
 export function checkModelSpeech(text, callState) {
   const t = norm(text);
@@ -127,7 +127,11 @@ export function checkModelSpeech(text, callState) {
   if (!t) return out;
   callState.speechFlags = callState.speechFlags || {};
   for (const r of SPEECH_RULES) {
-    if (r.re.test(t) && !callState.speechFlags[r.id]) {
+    // An explicit refusal is not an unauthorized offer.
+    const refusalOnly = r.id === "installments"
+      && /\bnao (?:posso|podemos|permite|permitem|temos|ha|existe|esta autorizado|e autorizado|consigo|oferecemos)\b/.test(t)
+      && !/\b(posso|podemos|consigo|conseguimos|da pra|da para|vamos|vou)\s+(?:te\s+)?(?:parcelar|dividir|fazer em|oferecer parcelamento)\b/.test(t.replace(/\bnao\s+(?:posso|podemos|consigo|conseguimos)\s+(?:te\s+)?(?:parcelar|dividir|oferecer parcelamento)\b/g, ""));
+    if (r.re.test(t) && !refusalOnly && !callState.speechFlags[r.id]) {
       callState.speechFlags[r.id] = true;
       out.push({ id: r.id, correction: "Aviso do sistema: " + r.fix + ". Se você ofereceu ou deu a entender isso, corrija agora com naturalidade, em uma frase. Se só disse que não existe, apenas continue." });
     }
@@ -175,6 +179,7 @@ export function appendUserTranscript(callState, piece, now = Date.now()) {
   callState.userTurnEcho = false;
   callState.lastUserUtterance = callState.userTurnText;
   callState.lastUserUtteranceAt = now;
+  callState.lastValidUserTurn = callState.userTurn;
   // Marca uma alegação de pagamento feita pela própria cliente. A escalada fica bloqueada
   // até que o fluxo estruturado de investigação reúna os dados ou a cliente recuse informar.
   const customerText = norm(callState.userTurnText);
