@@ -45,16 +45,19 @@ test("o que a IA sabe antes da identidade: nome e motivo, sem valores", () => {
   assert.doesNotMatch(b, /123|901/); // nada do CPF
 });
 
-test("instrução de saída: sem CPF como padrão; telefone compartilhado pede confirmação segura", () => {
+test("instrução de saída: confirma só pelo nome, sem CPF; quem não é a cliente não ouve o motivo", () => {
   const out = buildSystemInstruction({ base: "PERSONA", context: "REGRAS", meta: { direction: "outbound" }, connected: true, target });
   assert.match(out, /^PERSONA/);
   assert.match(out, /LIGAÇÃO FEITA PELO GRUPO TOP/);
-  assert.match(out, /consta como contato no cadastro/);
+  assert.match(out, /é número errado/);
   assert.match(out, /chame de Maria/);
-  assert.match(out, /não peça CPF como padrão/);
+  assert.match(out, /Não peça CPF nem outra confirmação/);
+  assert.match(out, /se ela conhece a \[primeiro nome\], se é parente/);
+  assert.doesNotMatch(out, /três últimos números do CPF/);
   assert.match(out, /O QUE O SISTEMA GARANTE/);
   const shared = buildSystemInstruction({ base: "P", context: "R", meta: { direction: "outbound" }, connected: true, target: { ...target, sharedPhone: true } });
-  assert.match(shared, /mais de um cadastro/);
+  assert.match(shared, /também aparece em outro cadastro/);
+  assert.doesNotMatch(shared, /três últimos números do CPF/);
   const inb = buildSystemInstruction({ base: "P", context: "R", meta: { direction: "inbound" }, connected: true });
   assert.match(inb, /LIGAÇÃO RECEBIDA/);
   assert.match(inb, /nome completo e os três últimos números do CPF/);

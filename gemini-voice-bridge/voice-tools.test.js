@@ -56,13 +56,20 @@ test("saída: 'sou eu' confirma sem CPF quando o telefone é de um cadastro só"
   assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).total_collectible, 180);
 });
 
-test("saída: telefone compartilhado exige os 3 últimos do CPF", async () => {
+test("saída: telefone compartilhado também confirma só pelo nome, sem CPF", async () => {
   const st = outbound({ sharedPhone: true });
   say(st, "Sou eu");
   const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
-  assert.equal(r.needs_secure_check, true);
+  assert.equal(r.verified, true);
+  assert.equal(r.needs_secure_check, undefined);
+  assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).total_collectible, 180);
+});
+
+test("saída: 'não, é a irmã dela' não libera nada", async () => {
+  const st = outbound();
+  say(st, "Não, aqui é a irmã dela");
+  assert.equal((await vt.executeVoiceFunction("confirm_called_person", {}, st)).verified, false);
   assert.equal((await vt.executeVoiceFunction("get_customer_account", {}, st)).code, "IDENTITY_REQUIRED");
-  assert.equal((await vt.executeVoiceFunction("verify_customer_identity", { cpf_last3: "344" }, st)).verified, true);
 });
 
 test("entrada: nome completo e CPF, trava em 2 erros", async () => {

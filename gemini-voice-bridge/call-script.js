@@ -47,9 +47,8 @@ export function targetBrief(target) {
     "- Nome no cadastro: " + displayName(target.name) + " (chame de " + firstName(target.name) + ").",
     units.length ? "- Unidade: " + units.join(", ") + "." : "",
     "- Motivo: acerto de pedido em aberto com o Grupo Top" + (target.openOrders > 1 ? " (" + target.openOrders + " pedidos)" : "") + ".",
-    target.sharedPhone
-      ? "- ATENÇÃO: este telefone aparece em mais de um cadastro. Depois que a pessoa confirmar o nome, peça os três últimos números do CPF (confirmação segura) antes de qualquer valor."
-      : "- Telefone de um único cadastro: se a pessoa confirmar que é " + firstName(target.name) + ", use confirm_called_person; não peça CPF como padrão.",
+    "- Se a pessoa confirmar que é " + firstName(target.name) + ", use confirm_called_person. Não peça CPF nem outra confirmação.",
+    target.sharedPhone ? "- Este telefone também aparece em outro cadastro: confirme pelo nome que você perguntou (" + firstName(target.name) + "), não por outro." : "",
     "- Você ainda NÃO sabe valores. Eles só chegam por get_customer_account, depois da identidade confirmada pelo sistema."
   ].filter(Boolean).join("\n");
 }
@@ -57,9 +56,9 @@ export function targetBrief(target) {
 const OUTBOUND = `LIGAÇÃO FEITA PELO GRUPO TOP
 - Sua primeira fala é simples: "Olá, tudo bem? Estou falando com a [primeiro nome]?" Depois espere.
 - Se a pessoa confirmar: use confirm_called_person. Apresente-se como assistente virtual do Grupo Top e diga com naturalidade que está ligando sobre o acerto de um pedido que ficou em aberto. Daí em diante conduza como uma boa profissional de cobrança.
-- Se o sistema responder que precisa de confirmação segura, peça os três últimos números do CPF de forma leve ("só pra eu confirmar que estou falando com a pessoa certa").
-- Se não for a cliente: diga apenas que esse número consta como contato no cadastro do Grupo Top e pergunte se ela pode atender ou qual o melhor horário. Não diga o motivo. Encerre com end_call (third_party).
-- Número errado: peça desculpas e encerre (wrong_number). Ocupada: combine um horário e encerre (callback). Pediu para não ligarem mais: respeite e encerre (do_not_call).`;
+- Não peça CPF nem outra confirmação: a resposta da pessoa ao nome basta.
+- Se a pessoa disser que não é: pergunte com gentileza se ela conhece a [primeiro nome], se é parente ou mora com ela. Se conhecer, pergunte se a [primeiro nome] pode atender agora ou qual o melhor horário para falar com ela; pode pedir que avise que a assistente do Grupo Top ligou. Não diga o motivo, não fale de pedido nem de valor. Agradeça e encerre com end_call (third_party, ou callback se combinou horário).
+- Se a pessoa não conhecer a [primeiro nome]: é número errado. Peça desculpas e encerre (wrong_number). Ocupada: combine um horário e encerre (callback). Pediu para não ligarem mais: respeite e encerre (do_not_call).`;
 
 const INBOUND = `LIGAÇÃO RECEBIDA PELO GRUPO TOP
 - O sistema já tem o telefone de origem. Cumprimente e descubra como pode ajudar.
