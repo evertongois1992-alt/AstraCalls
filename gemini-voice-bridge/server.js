@@ -114,12 +114,18 @@ function clearSilenceNudge(callState, resetCount = false) {
   if (callState) callState.silenceNudgeTimer = null;
   if (resetCount && callState) callState.silenceNudges = 0;
 }
+function markUserActivity(callState) {
+  clearSilenceNudge(callState, true);
+  callState.modelTurnCompleteAt = 0;
+  callState.modelTurnNeedsReply = false;
+  callState.lastUserVoiceAt = Date.now();
+}
 function scheduleSilenceNudge(callId, gemini, callState, delayMs) {
-  if (callState.silenceNudgeTimer || callState.outcome || callState.hangupScheduled) return;
+  if (callState.silenceNudgeTimer || callState.outcome || active.get(callId)?.hangupScheduled) return;
   callState.silenceNudgeTimer = setTimeout(() => {
     callState.silenceNudgeTimer = null;
     const state = active.get(callId);
-    if (!state || state.closed || callState.outcome || callState.hangupScheduled) return;
+    if (!state || state.closed || state.hangupScheduled || callState.outcome) return;
     const lastActivity = Math.max(callState.lastUserVoiceAt || 0, callState.lastUserUtteranceAt || 0);
     if (Date.now() - lastActivity < 900) {
       scheduleSilenceNudge(callId, gemini, callState, 500);
@@ -142,6 +148,7 @@ function scheduleHangup(callId, reason) {
   const s = active.get(callId);
   if (!s || s.hangupScheduled) return;
   s.hangupScheduled = true;
+  clearSilenceNudge(s.callState);
   const startedAt = Date.now();
   const tick = setInterval(async () => {
     const st = active.get(callId);
@@ -250,6 +257,7 @@ async function runCall(callId, meta = {}) {
   let timer;
   let gemini;
   const connected = meta.mcpConnected === true ? true : await mcpConnected();
+  callState.mcpConnected = connected;
   gemini = await ai.live.connect({
     model: GEMINI_MODEL,
     config: {
@@ -269,8 +277,7 @@ async function runCall(callId, meta = {}) {
           const echoBefore = callState.echoCount || 0;
           appendUserTranscript(callState, message.serverContent.inputTranscription.text);
           if (!callState.userTurnEcho) {
-            clearSilenceNudge(callState, true);
-            callState.lastUserVoiceAt = Date.now();
+            markUserActivity(callState);
           }
           if ((callState.echoCount || 0) > echoBefore) console.warn("Eco provável descartado (a voz da IA voltou pela linha), chamada", callId);
         }
@@ -341,8 +348,7 @@ async function runCall(callId, meta = {}) {
       const audio = Buffer.from(data);
       if (Date.now() - (callState.lastAssistantPlaybackAt || 0) > 300
           && pcmLooksLikeSpeech(audio, VOICE_ACTIVITY_RMS_THRESHOLD)) {
-        clearSilenceNudge(callState, true);
-        callState.lastUserVoiceAt = Date.now();
+        markUserActivity(callState);
       }
       gemini.sendRealtimeInput({ audio: { data: audio.toString("base64"), mimeType: "audio/pcm;rate=16000" } });
     } else {
