@@ -56,8 +56,27 @@ function daysBetween(fromYmd, toYmd) {
 }
 
 // Validação da promessa. Retorna { ok } ou { ok:false, code, message }.
-export function validatePromise({ order, amount, dueDate, today, existingPromises = [], options }) {
+export function validatePromise({ order, amount, dueDate, today, existingPromises, promisesStatus, options }) {
+  // Sem a lista de promessas confirmada, não se sabe se já existe uma: não registra.
+  if (promisesStatus !== "ok" || !Array.isArray(existingPromises)) {
+    return { ok: false, code: "PROMISES_UNKNOWN", message: "Não consegui confirmar as promessas que ela já tem. Não registre promessa agora; diga que a equipe vai confirmar e ofereça passar ao gerente." };
+  }
   if (!order) return { ok: false, code: "ORDER_NOT_FOUND", message: "Pedido não encontrado. Não registre promessa." };
+  if (order.eligibility === "promise_active") {
+    return { ok: false, code: "PENDING_EXISTS", message: "Este pedido já tem promessa no prazo. Não crie outra nem cobre antes da data." };
+  }
+  if (order.eligibility === "proof_pending") {
+    return { ok: false, code: "PROOF_PENDING", message: "Este pedido tem comprovante de pagamento esperando aprovação. Não registre promessa; diga que o pagamento está em conferência." };
+  }
+  if (order.eligibility === "in_protest") {
+    return { ok: false, code: "ORDER_UNDER_REVIEW", message: "Este pedido está no protesto. Não registre promessa; ofereça passar ao gerente." };
+  }
+  if (order.eligibility === "settlement_overdue") {
+    return { ok: false, code: "NOT_DUE", message: "O acerto deste pedido ainda não foi feito. Não registre promessa; o vendedor precisa fazer o acerto." };
+  }
+  if (order.eligibility && order.eligibility !== "collectible" && !["awaiting_settlement","under_investigation","responsibility_review","closed_with_balance"].includes(order.eligibility)) {
+    return { ok: false, code: "ORDER_UNDER_REVIEW", message: "A situação deste pedido não permite promessa pela ligação. Ofereça passar ao gerente." };
+  }
   if (order.awaiting_settlement) {
     return { ok: false, code: "NOT_DUE", message: "Este pedido ainda espera o acerto do vendedor; não é débito. Não registre promessa." };
   }

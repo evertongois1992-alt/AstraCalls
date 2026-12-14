@@ -32,7 +32,7 @@ test("opções: nunca desconto nem parcelamento; promessa só se ligada", () => 
 });
 
 test("promessa: teto no saldo, data, prazo, duplicidade, pedido em revisão", () => {
-  const base = { order, today: "2026-12-14", options: opts };
+  const base = { order, today: "2026-12-14", options: opts, existingPromises: [], promisesStatus: "ok" };
   assert.equal(validatePromise({ ...base, amount: 180, dueDate: "2026-12-19" }).ok, true);
   assert.equal(validatePromise({ ...base, amount: 80, dueDate: "2026-12-19" }).ok, true);
   assert.equal(validatePromise({ ...base, amount: 200, dueDate: "2026-12-19" }).code, "ABOVE_BALANCE");
@@ -45,6 +45,19 @@ test("promessa: teto no saldo, data, prazo, duplicidade, pedido em revisão", ()
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "QUEBRADA" }, { order_id: "o1", status: "QUEBRADA" }] }).code, "PROMISE_LIMIT");
   assert.equal(validatePromise({ ...base, order: { ...order, investigation: true }, amount: 100, dueDate: "2026-12-19" }).code, "ORDER_UNDER_REVIEW");
   assert.equal(validatePromise({ ...base, order: { ...order, awaiting_settlement: true }, amount: 100, dueDate: "2026-12-19" }).code, "NOT_DUE");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "promise_active" }, amount: 100, dueDate: "2026-12-19" }).code, "PENDING_EXISTS");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "proof_pending" }, amount: 100, dueDate: "2026-12-19" }).code, "PROOF_PENDING");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "in_protest" }, amount: 100, dueDate: "2026-12-19" }).code, "ORDER_UNDER_REVIEW");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "settlement_overdue" }, amount: 100, dueDate: "2026-12-19" }).code, "NOT_DUE");
+  assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "collectible" }, amount: 100, dueDate: "2026-12-19" }).ok, true);
+});
+
+test("promessa: lista de promessas que falhou ou veio incompleta nunca vira 'sem promessa'", () => {
+  const base = { order, today: "2026-12-14", options: opts, amount: 100, dueDate: "2026-12-19" };
+  assert.equal(validatePromise({ ...base, existingPromises: null, promisesStatus: "failed" }).code, "PROMISES_UNKNOWN");
+  assert.equal(validatePromise({ ...base, existingPromises: [], promisesStatus: "incomplete" }).code, "PROMISES_UNKNOWN");
+  assert.equal(validatePromise({ ...base, existingPromises: [] }).code, "PROMISES_UNKNOWN"); // sem status = não confirmado
+  assert.equal(validatePromise({ ...base, existingPromises: [], promisesStatus: "ok" }).ok, true);
 });
 
 test("vigia da fala: desconto, parcelamento, ameaça e 'registrei' sem sucesso", () => {
