@@ -138,16 +138,41 @@ export function checkModelSpeech(text, callState) {
 }
 
 // Junta os pedaços da transcrição de uma mesma fala da cliente.
+// Eco: a voz da própria IA voltando pelo telefone (viva-voz, aparelho perto de outro) chega
+// como se fosse a fala da cliente. Se quase todas as palavras do que "a cliente disse" acabaram
+// de sair da boca da IA, é eco: não vale como resposta (nunca confirma identidade nem promessa).
+const ECHO_WINDOW_MS = 12000;
+const words = t => norm(t).split(/\s+/).filter(w => w.length > 1);
+export function isLikelyEcho(userText, recentModelText) {
+  const u = words(userText);
+  if (u.length < 3) return false; // "sim", "sou eu" curtos nunca são descartados
+  const m = new Set(words(recentModelText));
+  if (!m.size) return false;
+  const hits = u.filter(w => m.has(w)).length;
+  return hits / u.length >= 0.8;
+}
+function recentModelSpeech(callState, now) {
+  callState.modelSpoken = (callState.modelSpoken || []).filter(x => now - x.at <= ECHO_WINDOW_MS);
+  return callState.modelSpoken.map(x => x.text).join(" ") + " " + (callState.modelTurnText || "");
+}
 export function appendUserTranscript(callState, piece, now = Date.now()) {
-  if (callState.lastSpeaker !== "user") callState.userTurnText = "";
+  if (callState.lastSpeaker !== "user") { callState.userTurnText = ""; callState.userTurnEcho = false; }
   callState.userTurnText = ((callState.userTurnText || "") + piece).replace(/\s+/g, " ").trimStart();
   callState.lastSpeaker = "user";
+  if (isLikelyEcho(callState.userTurnText, recentModelSpeech(callState, now))) {
+    if (!callState.userTurnEcho) callState.echoCount = (callState.echoCount || 0) + 1;
+    callState.userTurnEcho = true;
+    return; // não conta como resposta da cliente
+  }
+  callState.userTurnEcho = false;
   callState.lastUserUtterance = callState.userTurnText;
   callState.lastUserUtteranceAt = now;
 }
-export function appendModelTranscript(callState, piece) {
+export function appendModelTranscript(callState, piece, now = Date.now()) {
   if (callState.lastSpeaker !== "model") callState.modelTurnText = "";
   callState.modelTurnText = ((callState.modelTurnText || "") + piece).replace(/\s+/g, " ").trimStart();
   callState.lastSpeaker = "model";
+  callState.modelSpoken = (callState.modelSpoken || []).filter(x => now - x.at <= ECHO_WINDOW_MS);
+  callState.modelSpoken.push({ text: piece, at: now });
   return callState.modelTurnText;
 }

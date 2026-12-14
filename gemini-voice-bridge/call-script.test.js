@@ -63,3 +63,9 @@ test("instrução de saída: confirma só pelo nome, sem CPF; quem não é a cli
   assert.match(inb, /nome completo e os três últimos números do CPF/);
   assert.doesNotMatch(inb, /CLIENTE DESTA LIGAÇÃO/);
 });
+
+test("papel: a IA nunca fala pela cliente e espera depois de perguntar", () => {
+  const out = buildSystemInstruction({ base: "P", context: "R", meta: { direction: "outbound" }, connected: true, target });
+  assert.match(out, /Nunca fale pela cliente/);
+  assert.match(buildOpening({ meta: { direction: "outbound" }, target }), /Não responda por ela/);
+});
