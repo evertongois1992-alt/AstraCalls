@@ -282,3 +282,14 @@ test("modo de teste: dois números de teste, cada um reconhecido e escolhido pel
   assert.equal(tm.planTestOutbound({ scenario: "nota_vencida", phones, phoneIndex: 1, today: "2026-12-14" }).phone, "5569999689392");
   assert.equal(tm.planTestOutbound({ scenario: "nota_vencida", phones, today: "2026-12-14" }).phone, "5522997549353");
 });
+
+test("comando de disparo: só cenário e posição do número, nunca telefone", () => {
+  assert.deepEqual(tm.parseTestCommand(["promessa_vencida:1", "nota_vencida:2"], 2).map(j => [j.scenario, j.phoneIndex]), [["promessa_vencida", 0], ["nota_vencida", 1]]);
+  assert.equal(tm.parseTestCommand(["nota_vencida"], 2)[0].phoneIndex, 0);
+  assert.equal(tm.parseTestCommand(["nota_vencida:1", "--promessa"], 2)[0].promisesEnabled, true);
+  assert.deepEqual(tm.parseTestCommand(["receber", "nota_a_vencer"], 2), [{ kind: "inbound", scenario: "nota_a_vencer", promisesEnabled: false }]);
+  assert.throws(() => tm.parseTestCommand(["nota_vencida:3"], 2), /não existe/);
+  assert.throws(() => tm.parseTestCommand(["5567999999999"], 2), /desconhecido/);
+  assert.throws(() => tm.parseTestCommand(["nota_vencida:5567999999999"], 2), /não existe/);
+  assert.throws(() => tm.parseTestCommand([], 2), /cenário/);
+});
