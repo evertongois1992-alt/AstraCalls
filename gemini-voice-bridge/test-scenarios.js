@@ -160,7 +160,7 @@ export function scenarioRaw(key, today) {
   return {
     ...s.build(today),
     unitRows: Object.values(UNITS).map(u => ({ unidadeid: u.id, unidade: u.name, enviodepromessawhatsapp: "N" })),
-    data_status: { orders: "ok", promises: "ok", payments: "ok", history: "ok" }
+    data_status: { orders: "ok", promises: "ok", payments: "ok", history: "ok", occurrences: "ok" }
   };
 }
 
