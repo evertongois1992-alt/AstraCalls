@@ -7,6 +7,8 @@ const OPEN = WebSocket.OPEN;
 const AUDIO_IDLE_MS = 650;
 const TURN_FALLBACK_MS = 2500;
 const makeId = () => crypto.randomUUID();
+const reasoning = String(process.env.OPENAI_BACKEND_REASONING || "low").toLowerCase();
+const BACKEND_REASONING = ["minimal", "low", "medium", "high"].includes(reasoning) ? reasoning : "low";
 
 export function normalizeSchema(schema) {
   if (Array.isArray(schema)) return schema.map(normalizeSchema);
@@ -30,7 +32,9 @@ function connectionError(status) {
   if (status === 429) return new Error("A OpenAI informou limite ou saldo insuficiente para esta API.");
   return new Error("Não foi possível conectar ao GPT-Live (HTTP " + status + ").");
 }
-function liveInstructions() {
+// Reserva para quando o servidor não manda as instruções da ligação (ex.: verificação da chave).
+// Na ligação, o servidor manda buildLiveInstructions (call-script.js), o mesmo jeito de falar do Gemini.
+function defaultLiveInstructions() {
   return [
     "Você é a assistente virtual de cobrança do Grupo Top. Fale sempre em português brasileiro, com voz acolhedora, natural e profissional.",
     "Use frases curtas, uma pergunta por vez e dê tempo para a pessoa responder.",
@@ -46,7 +50,7 @@ function liveInstructions() {
 }
 
 export function connectOpenAILive({
-  apiKey, systemInstruction = "", opening = "", declarations = [], callbacks = {},
+  apiKey, systemInstruction = "", liveInstructions = "", opening = "", declarations = [], callbacks = {},
   probe = false, Socket = WebSocket
 }) {
   return new Promise((resolve, reject) => {
@@ -188,7 +192,7 @@ export function connectOpenAILive({
       try {
         const session = {
           model: OPENAI_MODEL,
-          instructions: probe ? "Verificação técnica de conexão. Não fale nem inicie uma conversa." : liveInstructions(),
+          instructions: probe ? "Verificação técnica de conexão. Não fale nem inicie uma conversa." : (liveInstructions || defaultLiveInstructions()),
           audio: { format: { type: "audio/pcm", rate: 16000 }, output: { voice: OPENAI_VOICE } },
           input: !probe && opening ? [{
             type: "message",
@@ -203,7 +207,9 @@ export function connectOpenAILive({
               tools: probe ? [] : responseTools(declarations),
               tool_choice: "auto",
               parallel_tool_calls: false,
-              reasoning: { effort: "high" },
+              // Raciocínio "high" fazia a voz esperar e preencher com "um momento". As contas e as
+              // regras de dinheiro são feitas no código; o backend só decide a próxima fala.
+              reasoning: { effort: BACKEND_REASONING },
               max_output_tokens: 1600
             }
           }

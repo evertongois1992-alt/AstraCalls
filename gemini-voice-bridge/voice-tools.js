@@ -351,7 +351,7 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "confirm_called_person",
-      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apenas se apresente como assistente virtual do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema confere a fala e, se confirmar, já devolve a conta. Não peça CPF nesta ligação.",
+      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, se precisar falar, diga só que é do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema confere a fala e, se confirmar, já devolve a conta. Não peça CPF nesta ligação.",
       behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
@@ -591,7 +591,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         return { ok: true, verified: true, code: "IDENTITY_ALREADY_VERIFIED", message: "Identidade já confirmada. Não reinicie a apresentação nem consulte novamente." };
       }
       // Julga apenas fala da pessoa, nunca a confirmação alegada pelo modelo ou um eco.
-      if (callState.userTurnEcho || !identityAffirmative(callState.lastUserUtterance)) {
+      const calledFirstName = String(target.name || "").trim().split(/\s+/)[0] || "";
+      if (callState.userTurnEcho || !identityAffirmative(callState.lastUserUtterance, calledFirstName)) {
         const turn = callState.userTurn ?? callState.lastUserUtteranceAt ?? 0;
         const reply = norm(callState.lastUserUtterance);
         if (!callState.userTurnEcho && /^(?:nao\b|ela nao\b|ele nao\b|numero errado\b|engano\b)/.test(reply)) {
@@ -601,7 +602,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         const pending = callState.identityClarification;
         if (!pending) {
           callState.identityClarification = { turn };
-          return { ok: false, verified: false, code: "IDENTITY_CLARIFY_ONCE", message: "Pergunte uma única vez: 'Só pra confirmar, é você mesma?' Aguarde uma resposta nova. Não consulte a conta." };
+          const ask = calledFirstName ? "Desculpa, é a " + calledFirstName.charAt(0).toUpperCase() + calledFirstName.slice(1).toLowerCase() + " mesmo?" : "Desculpa, é você mesma?";
+          return { ok: false, verified: false, code: "IDENTITY_CLARIFY_ONCE", message: "A resposta não deixou claro quem está falando. Pergunte uma única vez, com naturalidade: '" + ask + "' Aguarde uma resposta nova. Não consulte a conta." };
         }
         if (pending.turn === turn || callState.userTurnEcho) {
           return { ok: false, verified: false, code: "IDENTITY_WAIT_FOR_REPLY", message: "Aguarde a resposta da pessoa em silêncio. Não repita a pergunta nem consulte o sistema." };

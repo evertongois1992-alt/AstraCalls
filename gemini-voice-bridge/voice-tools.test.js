@@ -496,3 +496,19 @@ test("negociação simulada calcula e confirma sem gravar no BagTop", async () =
   st.paymentClaimDetected = true;
   assert.equal((await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "FULL" }, st)).code, "NOT_COLLECTIBLE");
 });
+
+test("15/12 Rosana: 'Você está falando com a Rosana' confirma de primeira, sem 'é você mesma?'", async () => {
+  const st = outbound({ name: "ROSANA TESTE" });
+  say(st, "Sei. Você está falando com a Rosana , por quê");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.verified, true);
+  assert.equal(r.code, undefined);
+});
+
+test("resposta ambígua pede esclarecimento uma vez, pelo nome", async () => {
+  const st = outbound({ name: "ROSANA TESTE" });
+  say(st, "Quem quer falar?");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.code, "IDENTITY_CLARIFY_ONCE");
+  assert.match(r.message, /Desculpa, é a Rosana mesmo\?/);
+});

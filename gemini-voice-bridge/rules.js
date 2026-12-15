@@ -16,12 +16,22 @@ export function affirmative(text) {
 }
 
 // "Estou falando com a Maria?" -> resposta que confirma ser a pessoa.
-export function identityAffirmative(text) {
-  // "Alô? Sou eu" -> "sou eu"
-  const t = norm(text).replace(/^(?:(?:alo|oi|ola|opa|bom dia|boa tarde|boa noite|pronto|tudo bem)\b\s*)+/, "").trim();
+// name: primeiro nome da cliente chamada, para aceitar "você está falando com a Maria" e "é a Maria".
+export function identityAffirmative(text, name = "") {
+  // "Alô? Sou eu" -> "sou eu"; "Sei. Você está falando com a Rosana" -> "voce esta falando com a rosana"
+  const t = norm(text).replace(/^(?:(?:alo|oi|ola|opa|bom dia|boa tarde|boa noite|pronto|tudo bem|sei|hum|ah)\b\s*)+/, "").trim();
   if (!t || NEGATION.test(t) || /\b(nao e|nao sou|nao esta|nao ta|quem fala|quem e)\b/.test(t)) return false;
-  return /^(?:(?:ta\s+)+sim)(?:\s+mesmo)?$/.test(t) || /^(sim|sou|sou eu|e ela|e ele|e eu|ela mesma|ele mesmo|eu mesma|eu mesmo|isso|e sim|pois nao|falando|e a propria|e o proprio|aham|uhum|oi sou)(\b|$)/.test(t)
-    || /\b(sou eu|sou ela|sou ele|ela mesma|ele mesmo|eu mesma|eu mesmo|e ela mesma|e ele mesmo|pode falar)\b/.test(t);
+  const n = norm(name).split(" ")[0] || "";
+  if (n.length >= 2) {
+    const art = "(?:a |o )?";
+    const byName = new RegExp("(?:^|\\b)(?:(?:voce|vc|ce|tu) )?(?:esta|ta) falando com " + art + n + "\\b"
+      + "|^(?:e|aqui e|quem fala e|sou|eu sou) " + art + n + "\\b"
+      + "|^" + n + "(?: mesmo| mesma)?(?: falando)?$"
+      + "|^" + n + " falando\\b");
+    if (byName.test(t)) return true;
+  }
+  return /^(?:(?:ta\s+)+sim)(?:\s+mesmo)?$/.test(t) || /^(sim|sou|sou eu|e ela|e ele|e eu|ela mesma|ele mesmo|ela mesmo|eu mesma|eu mesmo|isso|e sim|pois nao|falando|e a propria|e o proprio|aham|uhum|oi sou)(\b|$)/.test(t)
+    || /\b(sou eu|sou ela|sou ele|ela mesma|ele mesmo|ela mesmo|eu mesma|eu mesmo|e ela mesma|e ele mesmo|pode falar)\b/.test(t);
 }
 
 // Quando a IA pode falar de valores, pedidos, pagamentos ou promessas.
@@ -206,6 +216,34 @@ const CLAIMS = [
   { id: "promise_claim", re: /\b(registrei|ficou registrad|esta registrad|promessa (foi )?registrad|ja gerei o pix|pix (foi )?gerado|ja mandei o pix)\b/, flag: "promiseExecuted", fix: "a promessa NÃO foi registrada pelo sistema; não diga que foi" },
   { id: "escalation_claim", re: /\b(ja encaminhei|foi encaminhad[oa]|encaminhei para o gerente|ja passei para o gerente|o gerente ja recebeu|caso ja esta com o gerente|o gerente vai entrar em contato)\b/, flag: "escalationSent", fix: "o encaminhamento ainda NÃO foi confirmado pelo sistema; não diga que foi enviado antes do sucesso da ferramenta" }
 ];
+// Jeito de falar (não é regra de dinheiro): idioma e frase de espera. Não vira fala de correção;
+// o servidor só registra no log e manda o lembrete junto da próxima resposta de ferramenta.
+const STYLE_RULES = [
+  { id: "idioma", re: /\b(hablando|hablar|usted|ustedes|gracias|estoy|senora|buenos|buenas|llamo|llamando|quiere|necesita|puede)\b/, fix: "Fale só em português do Brasil, sem nenhuma palavra em espanhol." },
+  { id: "frase_de_espera", re: /\b(um momento|um instante|um minutinho|so um minuto|um minuto por favor|aguarde|aguarda um pouco)\b/, fix: "Não use frase de espera como 'um momento', 'um instante' ou 'só um minutinho'; responda direto." }
+];
+export function checkModelStyle(text, callState) {
+  const t = norm(text);
+  const out = [];
+  if (!t) return out;
+  callState.styleFlags = callState.styleFlags || {};
+  callState.styleCounts = callState.styleCounts || {};
+  callState.styleTurns = callState.styleTurns || {};
+  for (const r of STYLE_RULES) {
+    if (!r.re.test(t)) continue;
+    const turn = callState.modelTurnCount || 0;
+    if (callState.styleTurns[r.id] !== turn) {
+      callState.styleTurns[r.id] = turn;
+      callState.styleCounts[r.id] = (callState.styleCounts[r.id] || 0) + 1;
+    }
+    if (!callState.styleFlags[r.id]) {
+      callState.styleFlags[r.id] = true;
+      out.push({ id: r.id, reminder: r.fix });
+    }
+  }
+  return out;
+}
+
 export function checkModelSpeech(text, callState) {
   const t = norm(text);
   const out = [];
@@ -279,7 +317,10 @@ export function appendUserTranscript(callState, piece, now = Date.now()) {
   }
 }
 export function appendModelTranscript(callState, piece, now = Date.now()) {
-  if (callState.lastSpeaker !== "model") callState.modelTurnText = "";
+  if (callState.lastSpeaker !== "model") {
+    callState.modelTurnText = "";
+    callState.modelTurnCount = (callState.modelTurnCount || 0) + 1;
+  }
   callState.modelTurnText = ((callState.modelTurnText || "") + piece).replace(/\s+/g, " ").trimStart();
   callState.lastSpeaker = "model";
   callState.modelSpoken = (callState.modelSpoken || []).filter(x => now - x.at <= ECHO_WINDOW_MS);

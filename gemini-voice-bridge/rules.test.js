@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise, buildNegotiationOffer, checkModelSpeech, appendUserTranscript, appendModelTranscript, isLikelyEcho } from "./rules.js";
+import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise, buildNegotiationOffer, checkModelSpeech, checkModelStyle, appendUserTranscript, appendModelTranscript, isLikelyEcho } from "./rules.js";
 
 const order = { id: "o1", balance: 180, investigation: false, responsibility: false, needs_human_review: false };
 const opts = allowedPaymentOptions({ PROMISES_ENABLED: "true" });
@@ -164,4 +164,31 @@ test("vigia permite condição calculada, mas não ameaça benefícios sociais o
   assert.deepEqual(checkModelSpeech("A empresa poderá avaliar protesto quando preenchidos os requisitos", {}).map(x => x.id), []);
   assert.deepEqual(checkModelSpeech("Se não pagar vai perder o Bolsa Família", {}).map(x => x.id), ["threat"]);
   assert.deepEqual(checkModelSpeech("Se não pagar vamos bloquear sua conta", {}).map(x => x.id), ["threat"]);
+});
+
+test("15/12: 'Você está falando com a Rosana' confirma a identidade (antes pedia 'é você mesma?')", () => {
+  assert.equal(identityAffirmative("Sei. Você está falando com a Rosana , por quê", "Rosana"), true);
+  assert.equal(identityAffirmative("É a Rosana", "ROSANA"), true);
+  assert.equal(identityAffirmative("Rosana falando", "Rosana"), true);
+  assert.equal(identityAffirmative("Isso, ela mesmo.", "Rosana"), true);
+  // outro nome, negação ou pergunta não confirmam
+  assert.equal(identityAffirmative("você está falando com a Maria", "Rosana"), false);
+  assert.equal(identityAffirmative("Não, aqui é a Maria", "Rosana"), false);
+  assert.equal(identityAffirmative("Quem fala?", "Rosana"), false);
+  assert.equal(identityAffirmative("Ela não está", "Rosana"), false);
+});
+
+test("jeito de falar: espanhol e frase de espera viram lembrete uma vez, contados por fala", () => {
+  const cs = {};
+  appendModelTranscript(cs, "Olá, tudo bem? Estou hablando com a Rosana?");
+  assert.deepEqual(checkModelStyle(cs.modelTurnText, cs).map(v => v.id), ["idioma"]);
+  appendUserTranscript(cs, "Isso");
+  appendModelTranscript(cs, "Entendi, um momento, por favor.");
+  assert.deepEqual(checkModelStyle(cs.modelTurnText, cs).map(v => v.id), ["frase_de_espera"]);
+  checkModelStyle(cs.modelTurnText, cs); // mesma fala, mais um pedaço: não conta de novo
+  appendUserTranscript(cs, "Tá");
+  appendModelTranscript(cs, "Certo, um instante.");
+  assert.deepEqual(checkModelStyle(cs.modelTurnText, cs), []); // lembrete já foi; só conta
+  assert.deepEqual(cs.styleCounts, { idioma: 1, frase_de_espera: 2 });
+  assert.deepEqual(checkModelStyle("Você consegue pagar no dia três? Pode ser.", {}), []);
 });
