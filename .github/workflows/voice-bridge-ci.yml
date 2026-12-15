@@ -1,0 +1,52 @@
+name: Voice Bridge CI
+
+on:
+  push:
+    branches: [gemini-live-voice-bridge, openai-live-pilot-bridge]
+    paths:
+      - "gemini-voice-bridge/**"
+      - ".github/workflows/voice-bridge-ci.yml"
+  pull_request:
+    branches: [gemini-live-voice-bridge]
+    paths:
+      - "gemini-voice-bridge/**"
+      - ".github/workflows/voice-bridge-ci.yml"
+
+concurrency:
+  group: voice-bridge-\${{ github.workflow }}-\${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: gemini-voice-bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install bridge dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Syntax checks
+        run: |
+          node --check openai-config.js
+          node --check openai-live.js
+          node --check server.js
+          node --check mcp-client.js
+          node --check voice-tools.js
+          node --check call-script.js
+          node --check rules.js
+          node --check capacity.js
+          node --check eligibility.js
+          node --check test-scenarios.js
+          node --check test-mode.js
+          node --check conversation-control.js
+      - name: Unit tests
+        run: |
+          node --test --test-reporter=spec openai-live.test.js pcm-playout.test.js call-script.test.js rules.test.js capacity.test.js eligibility.test.js conversation-control.test.js
+          node --experimental-test-module-mocks --test --test-reporter=spec voice-tools.test.js

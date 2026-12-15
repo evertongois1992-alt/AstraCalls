@@ -42,8 +42,6 @@ export class PcmPlayout {
       const tail = Buffer.alloc(2);
       tail.writeInt16LE(this.carry.readInt16LE(0));
       this.queue = Buffer.concat([this.queue, tail]);
-    } else if (this.inputRate === 16000 && this.carry.length) {
-      this.queue = Buffer.concat([this.queue, Buffer.alloc(1)]);
     }
     this.carry = Buffer.alloc(0);
     this.finished = true;

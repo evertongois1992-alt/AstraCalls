@@ -5,8 +5,6 @@ import { GoogleGenAI } from "@google/genai";
 import WebSocket from "ws";
 import { OPENAI_MODEL, OPENAI_BACKEND_MODEL, OPENAI_VOICE, normalizeKey, getOpenAIKey, saveOpenAIKey, removeOpenAIKey, selectTestProvider, openAIStorageReady } from "./openai-config.js";
 import { connectOpenAILive, validateOpenAIKey } from "./openai-live.js";
-import { OPENAI_MODEL, OPENAI_BACKEND_MODEL, OPENAI_VOICE, normalizeKey, getOpenAIKey, saveOpenAIKey, removeOpenAIKey, selectTestProvider } from "./openai-config.js";
-import { connectOpenAILive, validateOpenAIKey } from "./openai-live.js";
 import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
@@ -695,6 +693,7 @@ async function requestHandler(req, res) {
         const body = JSON.parse(await readBody(req) || "{}");
         if (body.action === "remove") await removeOpenAIKey();
         else if (body.action === "save") {
+          if (!openAIStorageReady()) throw new Error("Armazenamento protegido não configurado.");
           const key = normalizeKey(body.api_key);
           await validateOpenAIKey(key);
           await saveOpenAIKey(key);

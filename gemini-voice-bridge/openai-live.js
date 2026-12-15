@@ -37,6 +37,7 @@ function liveInstructions() {
     "Política de escuta: use confirmações breves e moderadas, sem interromper o raciocínio da pessoa.",
     "Política de delegação: o backend é responsável por localizar clientes, confirmar identidade, consultar saldos, investigar pagamentos, calcular negociações, preparar e confirmar promessas, encaminhar exceções e encerrar ligações.",
     "Delegue ao backend antes de responder sobre cadastro, dívida, valores, pagamentos, datas, parcelas ou qualquer ação no sistema. Aguarde o resultado verificado.",
+    "Se o resultado de uma ferramenta vier com scheduling SILENT, não repita a pergunta nem narre a investigação; continue ouvindo. Se vier WHEN_IDLE, espere a pessoa terminar de falar antes de comunicar o resultado.",
     "Nunca invente dados, prometa descontos, confirme acordos ou diga que registrou algo sem confirmação do backend. Se houver dúvida, pergunte com naturalidade."
   ].join("\n");
 }
@@ -136,7 +137,7 @@ export function connectOpenAILive({
             item: {
               type: "function_call_output",
               call_id: f.id,
-              output: JSON.stringify(f.response ?? {})
+              output: JSON.stringify({ ...(f.response ?? {}), ...(f.scheduling ? { scheduling: f.scheduling } : {}) })
             }
           });
           group.outputs.add(f.id);
