@@ -87,9 +87,9 @@ export class ConversationTurnGate {
   queueCorrection(id, text) {
     if (!this.closed && !this.corrections.has(id)) this.corrections.set(id, text);
   }
-  takeAction({ now = Date.now(), drained, lastPlaybackAt = 0 } = {}) {
+  takeAction({ now = Date.now(), drained, lastPlaybackAt = 0, mediaReady = true } = {}) {
     const t = this.current;
-    if (this.closed || !t || !t.completed || !drained || this.pendingTools || t.deferred.length
+    if (!mediaReady || this.closed || !t || !t.completed || !drained || this.pendingTools || t.deferred.length
         || t.interrupted || t.customerTurn !== this.customerTurn || t.actionTaken) return null;
     const quietSince = Math.max(t.completedAt, lastPlaybackAt, this.lastActivityAt);
     if (now - quietSince < this.quietMs) return null;
@@ -124,4 +124,12 @@ export class ConversationTurnGate {
 export function investigationScheduling(turn, current, code) {
   return !turn || turn !== current || turn.interrupted || turn.hadAudio || turn.text.trim()
     || ["NO_NEW_CUSTOMER_ANSWER", "CUSTOMER_ANSWER_REQUIRED"].includes(code) ? "SILENT" : "WHEN_IDLE";
+}
+
+// Decoded PCM, including silent frames, proves the inbound media path was
+// working recently. No packets is not evidence that the customer is quiet.
+export function inboundMediaReady(state, now = Date.now()) {
+  return Number(state.inboundPcmFrames) > 0
+    && Number(state.lastInboundPcmAt) > 0
+    && now - state.lastInboundPcmAt <= 8000;
 }

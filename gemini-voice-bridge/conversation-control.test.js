@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pcmLooksLikeSpeech, expectsCustomerReply, silenceNudgeInstruction, ConversationTurnGate, investigationScheduling } from "./conversation-control.js";
+import { pcmLooksLikeSpeech, expectsCustomerReply, silenceNudgeInstruction, ConversationTurnGate, investigationScheduling, inboundMediaReady } from "./conversation-control.js";
 
 function pcm(values) {
   const b = Buffer.alloc(values.length * 2);
@@ -142,4 +142,15 @@ test("investigação após fala usa SILENT; turno sem áudio usa WHEN_IDLE", () 
   t.interrupted = true;
   assert.equal(investigationScheduling(t, t, undefined), "SILENT");
   assert.equal(investigationScheduling(t, gate.begin(2000), undefined), "SILENT");
+});
+
+test("ausência de mídia não gera retomadas nem correções faladas", () => {
+  const gate = new ConversationTurnGate();
+  question(gate);
+  assert.equal(inboundMediaReady({ inboundPcmFrames: 0, lastInboundPcmAt: 0 }, 2300), false);
+  assert.equal(tick(gate, 2300, { mediaReady: false }), null);
+  assert.equal(gate.nudges, 0);
+  assert.equal(inboundMediaReady({ inboundPcmFrames: 1, lastInboundPcmAt: 2000 }, 2300), true);
+  assert.equal(inboundMediaReady({ inboundPcmFrames: 1, lastInboundPcmAt: 2000 }, 10001), false);
+  assert.equal(tick(gate, 2300, { mediaReady: true }).number, 1);
 });

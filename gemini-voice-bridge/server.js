@@ -8,7 +8,7 @@ import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } fro
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
 import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech, allowedPaymentOptions } from "./rules.js";
-import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling } from "./conversation-control.js";
+import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling, inboundMediaReady } from "./conversation-control.js";
 import { createCapacity } from "./capacity.js";
 import { parseTestPhones, isTestPhone, maskPhone, listScenarios, planTestOutbound } from "./test-mode.js";
 
@@ -253,6 +253,11 @@ async function runCall(callId, meta = {}) {
     seenToolIds: new Set(),
     cancelledToolIds: new Set(),
     lastAssistantPlaybackAt: 0,
+    mediaConnectedAt: 0,
+    inboundPcmFrames: 0,
+    inboundPcmBytes: 0,
+    lastInboundPcmAt: 0,
+    mediaGapReported: false,
     lastUserVoiceAt: 0,
     firstResponseAudioLogged: false
   };
@@ -336,7 +341,16 @@ async function runCall(callId, meta = {}) {
   active.set(callId, state);
   astra.on("open", () => {
     console.log("Áudio conectado para chamada", callId, "PCM paced 60ms");
+    callState.mediaConnectedAt = Date.now();
     timer = setInterval(() => {
+      const now = Date.now();
+      const mediaReady = inboundMediaReady(callState, now);
+      if (!mediaReady && !callState.mediaGapReported
+          && now - (callState.lastInboundPcmAt || callState.mediaConnectedAt) >= 8000) {
+        callState.mediaGapReported = true;
+        console.warn("MEDIA_RX_GAP: ausência de PCM de entrada; retomadas suspensas", callId,
+          "frames:", callState.inboundPcmFrames);
+      }
       if (astra.readyState !== WebSocket.OPEN || astra.bufferedAmount > 1920) return;
       const frame = playout.nextFrame();
       if (frame) {
@@ -345,6 +359,7 @@ async function runCall(callId, meta = {}) {
       } else if (!state.hangupScheduled && !callState.outcome) {
         const action = callState.turnGate.takeAction({
           drained: playout.finished && !playout.playing && playout.queue.length === 0 && astra.bufferedAmount === 0,
+          mediaReady,
           lastPlaybackAt: callState.lastAssistantPlaybackAt
         });
         if (action) {
@@ -362,6 +377,16 @@ async function runCall(callId, meta = {}) {
   astra.on("message", (data, isBinary) => {
     if (isBinary) {
       const audio = Buffer.from(data);
+      if (audio.length < 2 || audio.length % 2 !== 0) return;
+      callState.inboundPcmFrames++;
+      callState.inboundPcmBytes += audio.length;
+      callState.lastInboundPcmAt = Date.now();
+      if (callState.inboundPcmFrames === 1 || callState.mediaGapReported) {
+        console.log("MEDIA_RX_OK: PCM de entrada recebido", callId,
+          "frames:", callState.inboundPcmFrames,
+          "after_ms:", callState.lastInboundPcmAt - callState.mediaConnectedAt);
+      }
+      callState.mediaGapReported = false;
       if (Date.now() - (callState.lastAssistantPlaybackAt || 0) > 300
           && pcmLooksLikeSpeech(audio, VOICE_ACTIVITY_RMS_THRESHOLD)) {
         markUserActivity(callState);
@@ -386,6 +411,10 @@ function closeCall(id) {
   s.stopPlayout();
   console.log("PCM playout stats:", JSON.stringify(s.playout.stats));
   const cs = s.callState;
+  console.log("MEDIA_RX_STATS:", JSON.stringify({ callId: id,
+    frames: cs.inboundPcmFrames, bytes: cs.inboundPcmBytes,
+    mediaEstablished: cs.inboundPcmFrames > 0,
+    gapAtClose: cs.mediaGapReported }));
   cs.closed = true;
   cs.turnGate.close();
   clearTimeout(cs.identityDeadline);
@@ -396,7 +425,7 @@ function closeCall(id) {
   if (cs.echoCount) console.log("Eco provável na chamada", id, ":", cs.echoCount, "vez(es)");
   try { s.astra.close(); } catch {}
   try { s.gemini.close(); } catch {}
-  if (!s.callState.outcome) console.log("Resultado da ligação:", JSON.stringify({ callId: id, direction: s.callState.meta.direction, outcome: "hung_up_without_close" }));
+  if (!s.callState.outcome) console.log("Resultado da ligação:", JSON.stringify({ callId: id, direction: s.callState.meta.direction, outcome: cs.inboundPcmFrames === 0 ? "media_receive_unconfirmed" : "hung_up_without_close" }));
   console.log("Sessão de voz finalizada:", id);
 }
 async function answerIncoming(event) {
