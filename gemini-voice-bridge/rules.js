@@ -94,7 +94,7 @@ const cents = value => {
 };
 
 // A ferramenta só calcula propostas. Nunca altera saldo ou cria parcelas no ERP.
-export function buildNegotiationOffer({ order, today, kind, firstDueDate, firstAmount, monthlyAmount, options, promisesStatus, existingPromises, disputed = false }) {
+export function buildNegotiationOffer({ order, today, kind, firstDueDate, secondDueDate, firstAmount, monthlyAmount, options, promisesStatus, existingPromises, disputed = false }) {
   const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extra });
   if (disputed || !order || order.eligibility !== "collectible" || order.investigation || order.responsibility || order.proof_pending || order.in_protest || order.awaiting_settlement || order.needs_human_review) {
     return fail("NOT_COLLECTIBLE", "Não negocie este saldo: confira ou investigue a situação antes de cobrar.");
@@ -103,6 +103,14 @@ export function buildNegotiationOffer({ order, today, kind, firstDueDate, firstA
   if (existingPromises.some(p => p.order_id === order.id && p.status === "PENDENTE" && String(p.due_date || "").slice(0, 10) >= today)) return fail("PENDING_EXISTS", "Já existe compromisso no prazo; não faça outro.");
   const total = cents(order.balance);
   if (!total || !validYmd(today)) return fail("BAD_BALANCE", "Saldo ou data indisponível.");
+  // "Quero pagar tudo em 3 de fevereiro": em duas partes, a última fica na data dela e a
+  // primeira um mês antes. O limite da primeira data continua o mesmo (validado abaixo).
+  if (kind === "TWO_PAYMENTS" && !firstDueDate && secondDueDate) {
+    if (!validYmd(String(secondDueDate)) || !validYmd(today)) return fail("BAD_DATE", "Confirme uma data válida.");
+    const derived = monthDate(String(secondDueDate), -1);
+    if (derived < today) return fail("USE_FULL", "Essa data cabe no prazo de pagamento integral: proponha quitar tudo até essa data (FULL).");
+    firstDueDate = derived;
+  }
   const suppliedDate = firstDueDate !== undefined && firstDueDate !== null && firstDueDate !== "";
   const due = suppliedDate ? String(firstDueDate) : today;
   if (!validYmd(due)) return fail("BAD_DATE", "Confirme uma data válida.");

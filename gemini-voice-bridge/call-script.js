@@ -58,7 +58,7 @@ export function targetBrief(target) {
 const OUTBOUND = `LIGAÇÃO FEITA PELO GRUPO TOP
 - Sua primeira fala é simples, uma vez só: "Olá, tudo bem? Estou falando com a [primeiro nome]?" Depois espere.
 - Se a pessoa confirmar (por exemplo "sou eu", "é ela", "isso", "você está falando com a [primeiro nome]"): use confirm_called_person e aguarde. Enquanto o sistema confere, não fale de motivo, pedido ou valor; se precisar dizer algo, só "Aqui é do Grupo Top". A ferramenta já devolve a conta; não chame get_customer_account de novo. ok:true sozinho não confirma identidade.
-- Com verified:true, não cumprimente de novo nem agradeça duas vezes: diga em uma frase que é do Grupo Top e o motivo, e faça uma pergunta.
+- Com verified:true, não cumprimente de novo nem agradeça duas vezes. Fale curto: quem é, o motivo, o saldo e uma pergunta. Ex.: "[primeiro nome], aqui é do Grupo Top. É sobre o acerto do [linha] que você pegou com o [vendedor]: ficou um saldo de [valor]. Consegue acertar hoje?" Pagamentos já feitos e outros detalhes só se ela perguntar ou questionar o valor.
 - Se o sistema pedir esclarecimento, pergunte uma vez, com naturalidade, e fique em silêncio até a resposta. Se disser que não confirmou ou não conseguiu acessar a conta, siga a orientação da ferramenta, sem tentar novamente.
 - Não peça CPF nem outra confirmação: a resposta da pessoa ao nome basta.
 - Se a pessoa disser que não é: pergunte com gentileza se ela conhece a [primeiro nome], se é parente ou mora com ela. Se conhecer, pergunte se a [primeiro nome] pode atender agora ou qual o melhor horário para falar com ela; pode pedir que avise que o Grupo Top ligou. Não diga o motivo, não fale de pedido nem de valor. Agradeça e encerre com end_call (third_party, ou callback se combinou horário).
@@ -153,7 +153,7 @@ export function buildLiveInstructions({ meta, target, assistantName = "" }) {
     "Delegation policy:",
     "Backend capabilities: confirmar a identidade da pessoa chamada, consultar conta, pedidos e pagamentos, investigar pagamento informado, calcular propostas, confirmar aceite, encaminhar ao gerente e registrar o resultado e encerrar a ligação.",
     "Delegate to the backend when: a pessoa responde se é ou não a cliente; fala de valores, pedidos, pagamentos, datas, parcelas ou comprovantes; aceita ou recusa uma proposta; autoriza um encaminhamento; ou a conversa termina (despedida, \"não, obrigada\", \"tchau\"), para o backend registrar o resultado e encerrar a ligação.",
-    "Do not delegate when: a pessoa só cumprimenta ou diz \"alô\"; pede para repetir; pergunta seu nome ou se você é uma IA; ou faz conversa simples.",
+    "Do not delegate when: a pessoa só cumprimenta ou diz \"alô\"; pede para repetir; pergunta seu nome ou se você é uma IA; faz conversa simples; ou só diz \"hoje não consigo\" sem dar data. Nesse último caso, pergunte você mesma, sem valores: \"Tudo bem. Você consegue ainda nesta semana, ou qual dia fica bom?\" e delegue quando ela der um dia ou falar de valores.",
     "Enquanto o backend trabalha: não diga frase de espera, não adiante resultado e não invente valores. Se a pessoa falar, escute.",
     "Quando o resultado chegar: diga só o conteúdo, curto, sem repetir cumprimento, agradecimento ou confirmação que você já falou, e sem dizer que consultou algo. Nunca diga que registrou, encaminhou ou aprovou algo sem o backend confirmar."
   ].join("\n\n");

@@ -401,12 +401,13 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "prepare_negotiation_offer",
-      description: "Calcula uma contraproposta concreta para um único pedido confirmado e cobrável, sem gravar nada. FULL: pagamento integral em até 30 dias. TWO_PAYMENTS: entrada de pelo menos metade e saldo no próximo mês. MONTHLY: só no teste, valores mensais a partir de R$ 200, prazo provisório de até seis pagamentos. Escolha progressivamente, sempre tentando maior valor e menor prazo viáveis. Informe first_due_date quando a cliente indicar o dia; sem data, use a prévia só para falar dos valores, depois pergunte a data. Retorna pagamentos com valores exatos, sem aprovação financeira. Não leia todas as opções, faça UMA contraproposta.",
+      description: "Calcula uma contraproposta concreta para um único pedido confirmado e cobrável, sem gravar nada. FULL: pagamento integral em até 30 dias. TWO_PAYMENTS: entrada de pelo menos metade e saldo no próximo mês (se a cliente pedir uma data mais longe para o total, mande second_due_date com essa data). MONTHLY: só no teste, valores mensais a partir de R$ 200, prazo provisório de até seis pagamentos. Escolha progressivamente, sempre tentando maior valor e menor prazo viáveis. Informe first_due_date quando a cliente indicar o dia; sem data, use a prévia só para falar dos valores, depois pergunte a data. Retorna pagamentos com valores exatos, sem aprovação financeira. Não leia todas as opções, faça UMA contraproposta.",
       behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {
         order_ref: { type: "STRING", description: "Referência do pedido confirmado." },
         kind: { type: "STRING", enum: ["FULL", "TWO_PAYMENTS", "MONTHLY"] },
         first_due_date: { type: "STRING", description: "Primeira data escolhida pela cliente, YYYY-MM-DD; omita se ainda não sabe." },
+        second_due_date: { type: "STRING", description: "Só TWO_PAYMENTS: a data que a cliente quer para terminar de pagar (YYYY-MM-DD). O sistema põe a primeira parte um mês antes. Use quando ela pedir para pagar tudo numa data além do prazo." },
         first_amount: { type: "NUMBER", description: "Entrada maior, quando negociada. Omitir para usar a metade ou valor mensal calculado." },
         monthly_amount: { type: "NUMBER", description: "Valor mensal da contraproposta, quando MONTHLY." }
       }, required: ["order_ref", "kind"] }
@@ -761,7 +762,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (account.data_status?.orders !== "ok") return { ok: false, code: "ACCOUNT_DATA_UNAVAILABLE", message: "Não negocie sem saldo confirmado." };
       const order = account.orders.find(o => o.ref === String(args.order_ref || ""));
       const offer = buildNegotiationOffer({
-        order, today: todayLocal(), kind: args.kind, firstDueDate: args.first_due_date,
+        order, today: todayLocal(), kind: args.kind, firstDueDate: args.first_due_date, secondDueDate: args.second_due_date,
         firstAmount: args.first_amount, monthlyAmount: args.monthly_amount,
         options: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }),
         promisesStatus: account.data_status?.promises, existingPromises: account.promises,
@@ -772,7 +773,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         evidenceTurn: callState.lastValidUserTurn ?? null };
       return { ...offer, order_code: order.code, message: offer.dates_confirmed
         ? "Apresente a condição concreta, com os valores e datas calculados. Pergunte se fica viável; não diga que registrou. Se houver aceite claro, use confirm_negotiation_offer."
-        : "Use apenas os valores como contraproposta. A primeira data ainda não foi escolhida; pergunte qual dia dentro dos próximos 30 dias fica viável e recalcule antes de confirmar." };
+        : "Use apenas os valores como contraproposta. A primeira data ainda não foi escolhida; pergunte o dia mais próximo que fica viável para a primeira parte e recalcule antes de confirmar." };
     }
     case "confirm_negotiation_offer": {
       const q = callState.negotiationQuote;

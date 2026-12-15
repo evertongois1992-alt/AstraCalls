@@ -39,12 +39,13 @@ export function isFarewell(text) {
   return FAREWELL.test(plain(text));
 }
 
-// Resultado quando a ligação termina sem end_call: usa o que o sistema confirmou na conversa.
+// Resultado quando a ligação termina sem end_call. outcome = resultado comercial (o que o sistema
+// confirmou na conversa); ended_by = motivo técnico do desligamento. São coisas separadas.
 export function outcomeWithoutEndCall(cs = {}) {
   const facts = cs.escalationSent ? "escalated"
     : (cs.promiseExecuted || cs.negotiationAccepted) ? "promise"
     : null;
   const saidGoodbye = isFarewell(cs.lastModelTurnText || cs.modelTurnText) || isFarewell(cs.lastUserUtterance);
   if (!facts && !saidGoodbye) return null;
-  return { outcome: facts || "other", ended_by: saidGoodbye ? "despedida_sem_end_call" : "cliente_desligou_depois_do_resultado" };
+  return { outcome: facts || "other", ended_by: saidGoodbye ? "cliente_desligou_apos_despedida" : "cliente_desligou_apos_resultado" };
 }

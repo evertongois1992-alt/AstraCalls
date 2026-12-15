@@ -17,11 +17,11 @@ test("despedida é reconhecida; pergunta não é", () => {
 
 test("15/12 OpenAI: encaminhou ao gerente e se despediu, mas a pessoa desligou antes do end_call -> 'escalated', não 'hung_up_without_close'", () => {
   const cs = { escalationSent: true, modelTurnText: "Perfeito, então agradeço pela atenção e, assim que tivermos retorno, a equipe te avisa. Tenha um bom dia.", lastUserUtterance: "Não" };
-  assert.deepEqual(outcomeWithoutEndCall(cs), { outcome: "escalated", ended_by: "despedida_sem_end_call" });
+  assert.deepEqual(outcomeWithoutEndCall(cs), { outcome: "escalated", ended_by: "cliente_desligou_apos_despedida" });
 });
 
 test("aceite simulado ou promessa -> 'promise'; despedida sem fato -> 'other'; conversa cortada no meio -> sem resultado inventado", () => {
   assert.equal(outcomeWithoutEndCall({ negotiationAccepted: { at: 1 }, modelTurnText: "Combinado. Tchau!" }).outcome, "promise");
-  assert.deepEqual(outcomeWithoutEndCall({ modelTurnText: "Tudo bem, tchau!" }), { outcome: "other", ended_by: "despedida_sem_end_call" });
+  assert.deepEqual(outcomeWithoutEndCall({ modelTurnText: "Tudo bem, tchau!" }), { outcome: "other", ended_by: "cliente_desligou_apos_despedida" });
   assert.equal(outcomeWithoutEndCall({ modelTurnText: "Oi, Rosana! Tudo bem? Aqui é do Grupo Top. Vi aqui" }), null);
 });

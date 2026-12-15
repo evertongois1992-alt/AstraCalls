@@ -137,8 +137,8 @@ function armFarewellHangup(callId, callState) {
     if (!st || st.callState !== callState || st.hangupScheduled || callState.outcome || callState.closed) return;
     const spokeAfter = Number(callState.lastUserUtteranceAt || 0) > armedAt;
     if (spokeAfter && !closingReply(callState.lastUserUtterance)) return; // a conversa continuou
-    const inferred = outcomeWithoutEndCall(callState) || { outcome: "other", ended_by: "despedida_sem_end_call" };
-    callState.outcome = { ...inferred, at: new Date().toISOString() };
+    const inferred = outcomeWithoutEndCall(callState) || { outcome: "other" };
+    callState.outcome = { ...inferred, ended_by: "ponte_encerrou_apos_despedida", at: new Date().toISOString() };
     console.log("Resultado da ligação:", JSON.stringify({ callId, direction: callState.meta.direction, ...callState.outcome }));
     scheduleHangup(callId, inferred.outcome);
   }, FAREWELL_HANGUP_MS);
@@ -194,7 +194,7 @@ function scheduleHangup(callId, reason) {
 function finishGuardedCall(callId, callState, outcome, code) {
   const state = active.get(callId);
   if (state?.callState !== callState || state.hangupScheduled) return;
-  callState.outcome = { outcome, reason: code, at: new Date().toISOString() };
+  callState.outcome = { outcome, reason: code, ended_by: "regra_de_seguranca", at: new Date().toISOString() };
   console.log("Encerramento protegido:", callId, code);
   scheduleHangup(callId, outcome);
 }
@@ -208,7 +208,7 @@ async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
     const args = typeof fc.args === "string" ? JSON.parse(fc.args) : (fc.args || {});
     if (fc.name === "end_call") {
       const outcome = CALL_OUTCOMES.includes(args.outcome) ? args.outcome : "other";
-      callState.outcome = { outcome, callback_time: String(args.callback_time || "").slice(0, 80), note: String(args.note || "").slice(0, 300), at: new Date().toISOString() };
+      callState.outcome = { outcome, ended_by: "assistente", callback_time: String(args.callback_time || "").slice(0, 80), note: String(args.note || "").slice(0, 300), at: new Date().toISOString() };
       // Log sem CPF nem valores: só o resultado, para a equipe acompanhar o piloto.
       console.log("Resultado da ligação:", JSON.stringify({ callId, direction: callState.meta.direction, customer: callState.target ? displayName(callState.target.name) : (callState.verifiedCustomer ? displayName(callState.verifiedCustomer.name) : ""), ...callState.outcome }));
       gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: { ok: true, message: "Ligação será encerrada. Não fale mais nada." } }] });
