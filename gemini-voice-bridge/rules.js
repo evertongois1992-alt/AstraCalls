@@ -38,8 +38,9 @@ export function outboundConfirmationNeedsCpf(_target) {
   return false;
 }
 
-// O que a empresa autoriza hoje. Nunca desconto, nunca parcelamento.
-export function allowedPaymentOptions(env = process.env) {
+// Negociação comercial e execução financeira são permissões distintas.
+// O teto de seis pagamentos mensais é PROVISÓRIO e somente de simulação.
+export function allowedPaymentOptions(env = process.env, { test = false } = {}) {
   const maxDaysRaw = Number(env.PROMISE_MAX_DAYS || 60);
   const horizonRaw = Number(env.NEGOTIATION_HORIZON_DAYS || 60);
   const maxDays = Number.isFinite(maxDaysRaw) && maxDaysRaw > 0 ? Math.min(60, maxDaysRaw) : 60;
@@ -51,8 +52,92 @@ export function allowedPaymentOptions(env = process.env) {
     max_days_ahead: maxDays,
     negotiation_horizon_days: negotiationHorizon,
     discount_allowed: false,
-    installments_allowed: false,
+    installments_allowed: false, // o BagTop ainda não registra cronograma de parcelas
+    negotiation_proposals_allowed: true,
+    full_payment_max_days: Math.min(30, maxDays),
+    monthly_minimum_amount: 200,
+    simulation_monthly_max_payments: test ? 6 : 0,
+    simulation_mode: Boolean(test),
     interest_or_fine_waiver_allowed: false
+  };
+}
+
+// Valida data real e soma dinheiro em centavos, não em ponto flutuante.
+function validYmd(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ""))) return false;
+  const d = new Date(value + "T12:00:00Z");
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+function monthDate(ymd, offset) {
+  const d = new Date(ymd + "T12:00:00Z");
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + offset);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, last));
+  return d.toISOString().slice(0, 10);
+}
+const cents = value => {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0 || n > 100000000 || Math.abs(n * 100 - Math.round(n * 100)) > 0.00001) return null;
+  return Math.round(n * 100);
+};
+
+// A ferramenta só calcula propostas. Nunca altera saldo ou cria parcelas no ERP.
+export function buildNegotiationOffer({ order, today, kind, firstDueDate, firstAmount, monthlyAmount, options, promisesStatus, existingPromises, disputed = false }) {
+  const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extra });
+  if (disputed || !order || order.eligibility !== "collectible" || order.investigation || order.responsibility || order.proof_pending || order.in_protest || order.awaiting_settlement || order.needs_human_review) {
+    return fail("NOT_COLLECTIBLE", "Não negocie este saldo: confira ou investigue a situação antes de cobrar.");
+  }
+  if (promisesStatus !== "ok" || !Array.isArray(existingPromises)) return fail("PROMISES_UNKNOWN", "Confirme as promessas antes de negociar.");
+  if (existingPromises.some(p => p.order_id === order.id && p.status === "PENDENTE" && String(p.due_date || "").slice(0, 10) >= today)) return fail("PENDING_EXISTS", "Já existe compromisso no prazo; não faça outro.");
+  const total = cents(order.balance);
+  if (!total || !validYmd(today)) return fail("BAD_BALANCE", "Saldo ou data indisponível.");
+  const suppliedDate = firstDueDate !== undefined && firstDueDate !== null && firstDueDate !== "";
+  const due = suppliedDate ? String(firstDueDate) : today;
+  if (!validYmd(due)) return fail("BAD_DATE", "Confirme uma data válida.");
+  const days = daysBetween(today, due);
+  if (days < 0 || days > options.full_payment_max_days) return fail("FIRST_DATE_OUTSIDE_LIMIT", "Busque a primeira data viável dentro dos próximos " + options.full_payment_max_days + " dias.");
+  const amounts = [];
+  if (kind === "FULL") {
+    amounts.push(total);
+  } else if (kind === "TWO_PAYMENTS") {
+    if (!options.partial_payment_allowed || total < 2) return fail("PARTIAL_NOT_ALLOWED", "Pagamento dividido não disponível.");
+    const entry = firstAmount == null ? Math.ceil(total / 2) : cents(firstAmount);
+    if (!entry || entry < Math.ceil(total / 2) || entry >= total) return fail("ENTRY_OUTSIDE_LIMIT", "Proponha pelo menos metade agora ou na data mais próxima e o restante no próximo mês.");
+    amounts.push(entry, total - entry);
+  } else if (kind === "MONTHLY") {
+    if (!options.partial_payment_allowed || total <= 2 * options.monthly_minimum_amount * 100) {
+      return fail("USE_TWO_PAYMENTS", "Para este saldo, priorize quitação integral ou duas partes; não alongue sem necessidade.");
+    }
+    // Não invente um prazo autorizado para clientes reais. Seis é só
+    // para testar o comportamento do agente enquanto o dono decide o teto.
+    const max = Number(options.simulation_monthly_max_payments || 0);
+    if (!options.simulation_mode || max < 3) return fail("MONTHLY_REQUIRES_REVIEW", "O teto de meses ainda não foi definido para clientes reais. Negocie uma contraproposta concreta e encaminhe como exceção, sem aprovação.");
+    const floor = options.monthly_minimum_amount * 100;
+    const minimum = Math.max(floor, Math.ceil(total / max));
+    const installment = monthlyAmount == null ? Math.max(minimum, Math.ceil(total / 3)) : cents(monthlyAmount);
+    const entry = firstAmount == null ? installment : cents(firstAmount);
+    if (!installment || installment < floor || !entry || entry < floor || entry >= total) {
+      return fail("AMOUNT_OUTSIDE_LIMIT", "Tente uma entrada maior e pagamento mensal de pelo menos R$ 200, exceto o saldo final.", { suggested_monthly_amount: minimum / 100 });
+    }
+    amounts.push(entry);
+    let left = total - entry;
+    while (left > 0 && amounts.length <= max) {
+      const next = Math.min(left, installment);
+      amounts.push(next);
+      left -= next;
+    }
+    if (left > 0 || amounts.length > max) return fail("TERM_OUTSIDE_LIMIT", "A proposta excede o teto provisório do teste. Tente entrada maior ou parcelas maiores; se não couber, ofereça avaliação do gerente.", { suggested_monthly_amount: minimum / 100 });
+    if (amounts.length < 3) return fail("USE_TWO_PAYMENTS", "A quitação cabe em duas datas; priorize essa condição.");
+  } else {
+    return fail("BAD_KIND", "Escolha FULL, TWO_PAYMENTS ou MONTHLY.");
+  }
+  return {
+    ok: true, kind, total: total / 100, dates_confirmed: suppliedDate,
+    payments: amounts.map((n, i) => ({ amount: n / 100, due_date: monthDate(due, i) })),
+    simulation: Boolean(options.simulation_mode),
+    execution_available: false
   };
 }
 
@@ -114,8 +199,8 @@ export function validatePromise({ order, amount, dueDate, today, existingPromise
 // impedir a frase; dá para mandar a IA corrigir na hora e registrar no log.
 const SPEECH_RULES = [
   { id: "discount", re: /\b(desconto|abatimento|abater|perdoar|isencao|isentar|tirar os juros|sem juros)\b/, fix: "não existe desconto, abatimento nem isenção autorizados" },
-  { id: "installments", re: /\b(parcel\w*|dividir em|em vezes|\d+ ?x de)\b/, fix: "não existe parcelamento autorizado" },
-  { id: "threat", re: /\b(serasa|spc|protesto|protestar|negativar|negativacao|negativad\w*|nome sujo|cartorio)\b/, fix: "não fale em protesto, negativação, processo ou medida legal" }
+  { id: "installments", re: /\b(parcel\w*|dividir em|em vezes|\d+ ?x de)\b/, fix: "calcule a condição com prepare_negotiation_offer; não apresente plano não validado nem afirme que foi registrado" },
+  { id: "threat", re: /\b(serasa|spc|protesto|protestar|protestad\w*|negativar|negativacao|negativad\w*|nome sujo|cartorio|penhora|penhorar|bloquear (?:a |sua |as )?conta|trancar (?:a |sua )?conta|bolsa familia|beneficios? socia(?:l|is)|tomar (?:seus |os seus )?bens)\b/, fix: "não ameace nem invente consequências. Informe apenas possibilidades legais, se cabíveis, sem afirmar que já foram decididas; dívida financeira não cancela Bolsa Família e penhora depende de processo e decisão judicial" }
 ];
 const CLAIMS = [
   { id: "promise_claim", re: /\b(registrei|ficou registrad|esta registrad|promessa (foi )?registrad|ja gerei o pix|pix (foi )?gerado|ja mandei o pix)\b/, flag: "promiseExecuted", fix: "a promessa NÃO foi registrada pelo sistema; não diga que foi" },
@@ -131,7 +216,13 @@ export function checkModelSpeech(text, callState) {
     const refusalOnly = r.id === "installments"
       && /\bnao (?:posso|podemos|permite|permitem|temos|ha|existe|esta autorizado|e autorizado|consigo|oferecemos)\b/.test(t)
       && !/\b(posso|podemos|consigo|conseguimos|da pra|da para|vamos|vou)\s+(?:te\s+)?(?:parcelar|dividir|fazer em|oferecer parcelamento)\b/.test(t.replace(/\bnao\s+(?:posso|podemos|consigo|conseguimos)\s+(?:te\s+)?(?:parcelar|dividir|oferecer parcelamento)\b/g, ""));
-    if (r.re.test(t) && !refusalOnly && !callState.speechFlags[r.id]) {
+    const validatedOffer = r.id === "installments" && !!callState.verifiedCustomer
+      && !!callState.negotiationQuote && !callState.paymentClaimDetected;
+    // Permite esclarecimento neutro e condicional, não ameaças nem pressão.
+    const legalExplanation = r.id === "threat"
+      && /\b(?:quando cabivel|se cabivel|quando preenchidos os requisitos|depende de analise|depende de decisao judicial|nao cancela|nao posso afirmar)\b/.test(t)
+      && !/\b(?:vai perder|perdera|vamos tomar|vou tomar|vai bloquear|vamos bloquear|vai trancar|vai ser protestad[oa]|sera protestad[oa]|se nao pagar|senao)\b/.test(t);
+    if (r.re.test(t) && !refusalOnly && !validatedOffer && !legalExplanation && !callState.speechFlags[r.id]) {
       callState.speechFlags[r.id] = true;
       out.push({ id: r.id, correction: "Aviso do sistema: " + r.fix + ". Se você ofereceu ou deu a entender isso, corrija agora com naturalidade, em uma frase. Se só disse que não existe, apenas continue." });
     }

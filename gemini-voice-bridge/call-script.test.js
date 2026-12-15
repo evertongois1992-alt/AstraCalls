@@ -95,6 +95,7 @@ test("instrução de negociação: prioriza quitação integral em até 60 dias 
   });
   assert.match(out, /quitação integral em até 60 dias/);
   assert.match(out, /Registro automático de promessa\/Pix: NÃO/);
-  assert.match(out, /Parcelamento: NÃO/);
+  assert.match(out, /Parcelamento registrado automaticamente no ERP: NÃO/);
+  assert.match(out, /Primeira data de pagamento: até 30 dias/);
   assert.match(out, /Desconto: NÃO/);
 });

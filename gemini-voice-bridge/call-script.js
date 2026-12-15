@@ -80,7 +80,7 @@ const ROLE = `SEU PAPEL E RITMO DE CONVERSA
 const SYSTEM_GUARANTEES = `O QUE O SISTEMA GARANTE (não depende de você, mas siga):
 - Valores, pedidos e pagamentos só aparecem depois da identidade confirmada pelo sistema.
 - Promessa: nunca acima do saldo, nunca com data passada ou além do prazo autorizado, nunca duplicada, e só com o sim claro da cliente depois da pergunta.
-- Desconto, parcelamento e isenção não são autorizados. Explique isso apenas quando necessário, sem prometer condições proibidas.
+- Desconto e isenção não são autorizados. Negocie integral até 30 dias, depois entrada de pelo menos metade e saldo no mês seguinte. Calcule com prepare_negotiation_offer; condições mensais mais longas somente no limite informado pelo sistema. Não confunda proposta com registro no ERP.
 - Você só pode dizer que algo foi registrado ou encaminhado quando a ferramenta devolver sucesso.
 - Quando uma ferramenta recusar algo, explique à cliente com naturalidade, sem citar o sistema por dentro, e ofereça o próximo passo possível.`;
 
@@ -94,7 +94,11 @@ function paymentOptionsBrief(options) {
     "- Pagamento parcial: " + yesNo(options.partial_payment_allowed),
     "- Prazo máximo de uma promessa individual: " + options.max_days_ahead + " dias",
     "- Desconto: " + yesNo(options.discount_allowed),
-    "- Parcelamento: " + yesNo(options.installments_allowed),
+    "- Parcelamento registrado automaticamente no ERP: " + yesNo(options.installments_allowed),
+    "- Primeira data de pagamento: até " + (options.full_payment_max_days || 30) + " dias; tente a mais próxima.",
+    "- Condição comercial progressiva: integral; metade ou entrada maior e saldo no próximo mês; depois mensal conforme limites.",
+    "- Valor mensal de referência: R$ " + (options.monthly_minimum_amount || 200) + " (última parcela pode ser o saldo residual).",
+    options.simulation_mode ? "- TESTE: limite provisório de até " + options.simulation_monthly_max_payments + " pagamentos mensais; confirme aceite simulado, sem gravar ou enviar Pix." : "- PRODUÇÃO: teto mensal maior que duas datas ainda não definido; exceções exigem avaliação. O ERP não registra cronograma automaticamente.",
     "- Isenção de juros/multa: " + yesNo(options.interest_or_fine_waiver_allowed),
     "Use somente estas condições; não invente exceções."
   ].join("\n");

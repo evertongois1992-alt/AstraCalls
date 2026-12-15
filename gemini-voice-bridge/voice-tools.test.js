@@ -470,3 +470,29 @@ test("investigação recusa eco e fala antiga, aceita fala válida durante respo
   st.lastUserUtteranceAt += 100;
   assert.equal((await vt.executeVoiceFunction("update_payment_investigation", { order_ref: "P1", payment_method: "DINHEIRO" }, st)).code, "NO_NEW_CUSTOMER_ANSWER");
 });
+
+test("negociação simulada calcula e confirma sem gravar no BagTop", async () => {
+  const st = outbound();
+  st.test = { scenario: "negociacao_progressiva", promisesEnabled: false };
+  const before = calls.length;
+  assert.equal((await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "FULL" }, st)).code, "IDENTITY_REQUIRED");
+  say(st, "Sou eu");
+  const verified = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(verified.account.total_collectible, 1200);
+  const date = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  const half = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "TWO_PAYMENTS", first_due_date: date }, st);
+  assert.equal(half.payments[0].amount, 600);
+  const bad = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 100, first_due_date: date }, st);
+  assert.equal(bad.code, "AMOUNT_OUTSIDE_LIMIT");
+  const quote = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 200, first_due_date: date }, st);
+  assert.equal(quote.payments.length, 6);
+  assert.equal((await vt.executeVoiceFunction("confirm_negotiation_offer", {}, st)).code, "EXPLICIT_CONSENT_REQUIRED");
+  say(st, "Combinado");
+  st.lastUserUtteranceAt = Math.max(st.lastUserUtteranceAt, st.negotiationQuote.createdAt + 1);
+  const confirmed = await vt.executeVoiceFunction("confirm_negotiation_offer", {}, st);
+  assert.equal(confirmed.simulated, true);
+  assert.equal(confirmed.registered, false);
+  assert.equal(calls.length, before);
+  st.paymentClaimDetected = true;
+  assert.equal((await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "FULL" }, st)).code, "NOT_COLLECTIBLE");
+});

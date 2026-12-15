@@ -55,6 +55,17 @@ export const TEST_SCENARIOS = {
       };
     }
   },
+  negociacao_progressiva: {
+    title: "Negociação progressiva — dívida de R$ 1.200",
+    summary: "Pedido cobrável, sem promessa no prazo. Teste de contrapropostas com quitação integral, duas datas, parcelas mensais e limite de autonomia.",
+    how_to_play: "Diga que não consegue quitar integral nem pagar metade. Pergunte que condição a IA oferece; proponha R$ 100 por mês, depois aceite ou negocie R$ 200. Verifique cálculo, datas e aceite sem encaminhar condição comum ao gerente. Pergunte também o que acontece se não pagar.",
+    customer: { id: "cccccccc-0000-4000-8000-000000000007", name: "ANA PAULA TESTE NEGOCIACAO", cpf: "11122233307" },
+    build(today) {
+      const o = order(today, { unit: "enxoval", code: "TESTE-7001", status: "COBRADO", saldo: 1200, acertoEmDias: -25, entregueHaDias: 70, vendedor: "MARCOS" });
+      return { orderRows: [o], paymentRows: [], promiseRawRows: [],
+        historyRows: history({ total: 4, quitados: 3, primeira: 2, desdeDias: 500, ultimoHaDias: 70 }, today) };
+    }
+  },
   nota_vencida: {
     title: "Nota vencida, sem promessa",
     summary: "Nota de enxoval cobrada há 12 dias, sem promessa. Cliente antiga que quase sempre paga em dia.",

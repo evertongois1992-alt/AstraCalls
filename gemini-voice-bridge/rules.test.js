@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise, checkModelSpeech, appendUserTranscript, appendModelTranscript, isLikelyEcho } from "./rules.js";
+import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise, buildNegotiationOffer, checkModelSpeech, appendUserTranscript, appendModelTranscript, isLikelyEcho } from "./rules.js";
 
 const order = { id: "o1", balance: 180, investigation: false, responsibility: false, needs_human_review: false };
 const opts = allowedPaymentOptions({ PROMISES_ENABLED: "true" });
@@ -134,4 +134,34 @@ test("fala do modelo não apaga a última fala válida do cliente", () => {
   assert.equal(st.lastValidUserTurn, turn);
   assert.equal(st.lastUserUtterance, "Paguei metade em dinheiro");
   assert.equal(st.lastUserUtteranceAt, 1000);
+});
+
+test("negociação: 30 dias, duas partes exatas e vencimento no próximo mês", () => {
+  const base = { order: { id: "o1", balance: 236.41, eligibility: "collectible" }, today: "2026-12-14",
+    options: allowedPaymentOptions({}, { test: true }), promisesStatus: "ok", existingPromises: [] };
+  assert.equal(buildNegotiationOffer({ ...base, kind: "FULL", firstDueDate: "2027-01-14" }).code, "FIRST_DATE_OUTSIDE_LIMIT");
+  const p = buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstDueDate: "2026-12-31" });
+  assert.deepEqual(p.payments, [{ amount: 118.21, due_date: "2026-12-31" }, { amount: 118.20, due_date: "2027-01-31" }]);
+  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstAmount: 50 }).code, "ENTRY_OUTSIDE_LIMIT");
+  assert.equal(buildNegotiationOffer({ ...base, kind: "FULL", firstDueDate: "2026-12-32" }).code, "BAD_DATE");
+  assert.equal(buildNegotiationOffer({ ...base, kind: "FULL", disputed: true }).code, "NOT_COLLECTIBLE");
+});
+test("negociação mensal: R$200, teto de seis somente no teste e saldo residual", () => {
+  const base = { order: { id: "o1", balance: 1200, eligibility: "collectible" }, today: "2026-12-14",
+    options: allowedPaymentOptions({}, { test: true }), promisesStatus: "ok", existingPromises: [] };
+  assert.equal(buildNegotiationOffer({ ...base, kind: "MONTHLY", monthlyAmount: 100 }).code, "AMOUNT_OUTSIDE_LIMIT");
+  const p = buildNegotiationOffer({ ...base, kind: "MONTHLY", monthlyAmount: 200, firstDueDate: "2026-12-31" });
+  assert.equal(p.payments.length, 6);
+  assert.equal(p.payments.reduce((a, x) => a + x.amount, 0), 1200);
+  assert.equal(p.payments[2].due_date, "2027-02-28");
+  assert.equal(buildNegotiationOffer({ ...base, order: { ...base.order, balance: 2400 }, kind: "MONTHLY", monthlyAmount: 200 }).code, "TERM_OUTSIDE_LIMIT");
+  assert.equal(buildNegotiationOffer({ ...base, options: allowedPaymentOptions({}), kind: "MONTHLY", monthlyAmount: 200 }).code, "MONTHLY_REQUIRES_REVIEW");
+  assert.equal(buildNegotiationOffer({ ...base, order: { ...base.order, eligibility: "promise_active" }, kind: "TWO_PAYMENTS" }).code, "NOT_COLLECTIBLE");
+});
+test("vigia permite condição calculada, mas não ameaça benefícios sociais ou bloqueio", () => {
+  const st = { verifiedCustomer: {}, negotiationQuote: { ok: true } };
+  assert.deepEqual(checkModelSpeech("Podemos dividir em duas parcelas", st), []);
+  assert.deepEqual(checkModelSpeech("A empresa poderá avaliar protesto quando preenchidos os requisitos", {}).map(x => x.id), []);
+  assert.deepEqual(checkModelSpeech("Se não pagar vai perder o Bolsa Família", {}).map(x => x.id), ["threat"]);
+  assert.deepEqual(checkModelSpeech("Se não pagar vamos bloquear sua conta", {}).map(x => x.id), ["threat"]);
 });

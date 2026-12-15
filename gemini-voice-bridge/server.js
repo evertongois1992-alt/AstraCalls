@@ -32,7 +32,6 @@ const NON_BLOCKING_TOOLS = new Set(getVoiceFunctionDeclarations().filter(d => d.
 const COLLECTION_CONTEXT = await readFile(new URL("./cobranca-context.md", import.meta.url), "utf8");
 // Personalidade e jeito de conversar (agente-prompt.md). SYSTEM_INSTRUCTION no Coolify substitui, se existir.
 const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prompt.md", import.meta.url), "utf8");
-const PAYMENT_OPTIONS = allowedPaymentOptions(process.env);
 const thinkingLevel = String(process.env.GEMINI_THINKING_LEVEL || "minimal").toLowerCase();
 const GEMINI_THINKING_LEVEL = ["minimal", "low", "medium", "high"].includes(thinkingLevel) ? thinkingLevel : "minimal";
 const GEMINI_THINKING_CONFIG = GEMINI_MODEL.includes("gemini-4-live") ? { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } } : {};
@@ -271,7 +270,7 @@ async function runCall(callId, meta = {}) {
     config: {
       responseModalities: ["AUDIO"],
       ...GEMINI_THINKING_CONFIG,
-      systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target, paymentOptions: PAYMENT_OPTIONS }),
+      systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target, paymentOptions: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }) }),
       tools: [{ functionDeclarations: getVoiceFunctionDeclarations() }],
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } } },
       inputAudioTranscription: {},

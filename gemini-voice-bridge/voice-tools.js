@@ -3,7 +3,7 @@ import { scenarioCustomer, scenarioRaw, scenarioOrderItems } from "./test-scenar
 import { randomUUID } from "node:crypto";
 import { callMcpTool, getMcpUnits, mcpConnected } from "./mcp-client.js";
 import { CALL_OUTCOMES } from "./call-script.js";
-import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise } from "./rules.js";
+import { affirmative, identityAffirmative, outboundConfirmationNeedsCpf, allowedPaymentOptions, validatePromise, buildNegotiationOffer } from "./rules.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const digits = (v) => String(v || "").replace(/\D/g, "");
@@ -400,6 +400,24 @@ export function getVoiceFunctionDeclarations() {
       }, required: ["order_ref"] }
     },
     {
+      name: "prepare_negotiation_offer",
+      description: "Calcula uma contraproposta concreta para um único pedido confirmado e cobrável, sem gravar nada. FULL: pagamento integral em até 30 dias. TWO_PAYMENTS: entrada de pelo menos metade e saldo no próximo mês. MONTHLY: só no teste, valores mensais a partir de R$ 200, prazo provisório de até seis pagamentos. Escolha progressivamente, sempre tentando maior valor e menor prazo viáveis. Informe first_due_date quando a cliente indicar o dia; sem data, use a prévia só para falar dos valores, depois pergunte a data. Retorna pagamentos com valores exatos, sem aprovação financeira. Não leia todas as opções, faça UMA contraproposta.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {
+        order_ref: { type: "STRING", description: "Referência do pedido confirmado." },
+        kind: { type: "STRING", enum: ["FULL", "TWO_PAYMENTS", "MONTHLY"] },
+        first_due_date: { type: "STRING", description: "Primeira data escolhida pela cliente, YYYY-MM-DD; omita se ainda não sabe." },
+        first_amount: { type: "NUMBER", description: "Entrada maior, quando negociada. Omitir para usar a metade ou valor mensal calculado." },
+        monthly_amount: { type: "NUMBER", description: "Valor mensal da contraproposta, quando MONTHLY." }
+      }, required: ["order_ref", "kind"] }
+    },
+    {
+      name: "confirm_negotiation_offer",
+      description: "Confirma uma proposta já calculada com datas exatas, somente depois de repetir valor, datas e pedir um SIM claro da cliente. No teste registra apenas o aceite simulado na memória da ligação, sem ERP/Pix. Para clientes reais retorna que falta formalização operacional, nunca afirma acordo registrado. Não use se cliente contestou o saldo.",
+      behavior: "BLOCKING",
+      parameters: { type: "OBJECT", properties: {}, required: [] }
+    },
+    {
       name: "prepare_payment_promise",
       description: "Prepara, mas NÃO registra, uma promessa para um pedido aberto. Só use depois que a cliente disser quanto e para qual data quer pagar. O sistema pode gerar uma cobrança Pix real. Depois de apresentar valor, data e geração do Pix, pergunte se ela autoriza; só então use confirm_payment_promise.",
       behavior: "NON_BLOCKING",
@@ -417,7 +435,7 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "prepare_human_escalation",
-      description: "Prepara um encaminhamento interno para gerente/administrativo, sem enviar ainda. Use também quando a cliente não consegue quitar em até 60 dias ou propõe várias parcelas/condições fora do autorizado. Registre fielmente a proposta dela (entrada, valor por parcela, frequência, quantidade, datas e forma). Uma parcela de R$ 200 é apenas proposta para análise humana, nunca condição aprovada pela IA. Depois explique que depende de avaliação e pergunte se autoriza encaminhar.",
+      description: "Prepara encaminhamento ao gerente, sem enviar ainda. Use para divergências, solicitação humana, exceção comercial após tentar uma contraproposta concreta ou formalização operacional de proposta aceita que o ERP ainda não registra. Diferencie EXCEÇÃO PARA AVALIAÇÃO de CONDIÇÃO NEGOCIADA PENDENTE DE FORMALIZAÇÃO. Registre os valores, datas e proposta real, sem afirmar aprovação ou retorno já agendado. Pergunte se autoriza encaminhar.",
       behavior: "NON_BLOCKING",
       parameters: { type: "OBJECT", properties: {
         order_ref: { type: "STRING", description: "Referência do pedido relacionado, se houver." },
@@ -603,7 +621,7 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       return { ok: true, verified: true, account, message: "Identidade confirmada. Diga o motivo de forma natural, com base na conta abaixo. Não leia a lista: fale do que importa." };
     }
     case "get_allowed_payment_options": {
-      return { ok: true, ...allowedPaymentOptions(process.env), message: "Ofereça só o que está como permitido aqui." };
+      return { ok: true, ...allowedPaymentOptions(process.env, { test: Boolean(callState.test) }), message: "Distinga oferta comercial de registro financeiro. Calcule com prepare_negotiation_offer." };
     }
     case "verify_customer_identity": {
       if ((callState.identityFailures || 0) >= 2) return { ok: true, verified: false, locked: true, message: "Duas tentativas sem confirmar. Não tente de novo nesta ligação. Não revele nada; diga que a equipe da unidade vai entrar em contato e encerre." };
@@ -734,7 +752,50 @@ export async function executeVoiceFunction(name, args, callState, services = {})
             : "Continue a investigação com UMA pergunta por vez. Faça agora a pergunta indicada em next_question. Não encaminhe ao gerente ainda e não peça novo pagamento."
       };
     }
+    case "prepare_negotiation_offer": {
+      callState.negotiationQuote = null;
+      if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, code: "IDENTITY_REQUIRED", message: "Confirme a identidade e a conta." };
+      const account = callState.accountSummary;
+      if (account.data_status?.orders !== "ok") return { ok: false, code: "ACCOUNT_DATA_UNAVAILABLE", message: "Não negocie sem saldo confirmado." };
+      const order = account.orders.find(o => o.ref === String(args.order_ref || ""));
+      const offer = buildNegotiationOffer({
+        order, today: todayLocal(), kind: args.kind, firstDueDate: args.first_due_date,
+        firstAmount: args.first_amount, monthlyAmount: args.monthly_amount,
+        options: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }),
+        promisesStatus: account.data_status?.promises, existingPromises: account.promises,
+        disputed: Boolean(callState.paymentClaimDetected || callState.paymentInvestigations?.[order?.ref])
+      });
+      if (!offer.ok) return offer;
+      callState.negotiationQuote = { ...offer, orderRef: order.ref, createdAt: Date.now(),
+        evidenceTurn: callState.lastValidUserTurn ?? null };
+      return { ...offer, order_code: order.code, message: offer.dates_confirmed
+        ? "Apresente a condição concreta, com os valores e datas calculados. Pergunte se fica viável; não diga que registrou. Se houver aceite claro, use confirm_negotiation_offer."
+        : "Use apenas os valores como contraproposta. A primeira data ainda não foi escolhida; pergunte qual dia dentro dos próximos 30 dias fica viável e recalcule antes de confirmar." };
+    }
+    case "confirm_negotiation_offer": {
+      const q = callState.negotiationQuote;
+      if (!callState.verifiedCustomer || callState.paymentClaimDetected || !q || !q.dates_confirmed || Date.now() - q.createdAt > 300000) {
+        return { ok: false, code: "NO_VALID_OFFER", message: "Não há proposta com datas válidas para confirmar. Não afirme acordo." };
+      }
+      if (callState.userTurnEcho || Number(callState.lastUserUtteranceAt || 0) <= q.createdAt ||
+          (q.evidenceTurn !== null && Number.isInteger(callState.lastValidUserTurn) && callState.lastValidUserTurn <= q.evidenceTurn) ||
+          !affirmative(callState.lastUserUtterance)) {
+        return { ok: false, code: "EXPLICIT_CONSENT_REQUIRED", message: "Ainda não há um sim explícito após apresentar a condição. Não confirme; ouça a cliente." };
+      }
+      if (callState.negotiationAccepted?.quote === q) {
+        return { ok: true, already_confirmed: true, registered: false, message: "Aceite já reconhecido nesta conversa; não repita a confirmação." };
+      }
+      callState.negotiationAccepted = { quote: q, at: Date.now() };
+      if (callState.test) {
+        console.log("[TESTE] Aceite de proposta simulada:", JSON.stringify({ kind: q.kind, payments: q.payments }));
+        return { ok: true, simulated: true, registered: false, payments: q.payments,
+          message: "Aceite confirmado apenas na simulação. Termine naturalmente: 'Combinado, então ficou assim: ...'. Não diga que registrou no sistema, gerou Pix ou enviou mensagem. Não encaminhe ao gerente uma condição comum do teste." };
+      }
+      return { ok: true, registered: false, requires_formalization: true, payments: q.payments,
+        message: "A cliente aceitou a proposta na conversa. Não há registro de acordo no ERP. Se for pagamento único e a promessa estiver habilitada, use o fluxo normal de promessa/Pix com confirmação. Caso contrário explique que falta formalizar e peça autorização para encaminhar à equipe para registro, não para renegociar uma condição dentro da política." };
+    }
     case "prepare_payment_promise": {
+      if (callState.paymentClaimDetected) return { ok: false, code: "PAYMENT_INVESTIGATION_REQUIRED", message: "Existe alegação de pagamento. Investigue antes de negociar ou registrar." };
       if (!callState.verifiedCustomer || !callState.accountSummary) return { ok: false, message: "Confirme a identidade e consulte a conta primeiro." };
       if (!promisesOn(callState)) return { ok: false, disabled: true, message: "O registro automático de promessa está desligado neste piloto. Não diga que registrou. Repita o valor e a data que a pessoa propôs e pergunte se pode passar ao gerente da unidade para registrar (prepare_human_escalation com reason \"promessa de pagamento\" e o valor e a data no resumo)." };
       const order = callState.accountSummary.orders.find(o => o.ref === String(args.order_ref || ""));
@@ -859,16 +920,18 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         if (pi.unknownFields?.length) paymentLines.push("Informações não lembradas/não informadas: " + pi.unknownFields.join(", "));
         if (pi.evidence?.length) paymentLines.push("Falas relevantes da cliente: " + pi.evidence.map(e => cleanProposalText(e.quote, 180)).join(" | ").slice(0, 700));
       }
+      const accepted = callState.negotiationAccepted?.quote;
+      const formalization = Boolean(accepted && order && accepted.orderRef === order.ref && !callState.paymentClaimDetected);
       const message = [
         "ATENDIMENTO POR VOZ - Grupo Top",
         "Cliente: " + customer.name,
         order ? "Pedido: " + order.code + " | Unidade: " + order.unit + " | Praça: " + order.plaza : "Unidade: " + (customer.units?.find(u => u.id === unitId)?.name || ""),
         "Motivo: " + String(args.reason || "").slice(0, 150),
         "Relato da cliente: " + String(args.summary || "").slice(0, 650),
-        proposalLines.length ? "PROPOSTA DA CLIENTE — NÃO APROVADA; requer avaliação humana:" : "",
-        ...proposalLines,
+        formalization ? "CONDIÇÃO ACEITA NA CONVERSA — PENDENTE DE FORMALIZAÇÃO NO ERP:" : (proposalLines.length ? "PROPOSTA DA CLIENTE — NÃO APROVADA; requer avaliação humana:" : ""),
+        ...(formalization ? accepted.payments.map(p => formatMoney(p.amount) + " em " + p.due_date) : proposalLines),
         ...paymentLines,
-        "Solicitação: conferir os pagamentos e evidências informados pela cliente antes de retomar a cobrança. Não considerar a dívida quitada nem o pagamento comprovado sem conciliação."
+        paymentInvestigation ? "Solicitação: conferir os pagamentos e evidências antes de retomar a cobrança. Não considerar quitação sem conciliação." : "Solicitação: avaliar ou formalizar a condição conforme descrito e retornar à cliente com a decisão e instruções de pagamento; não afirmar registro até confirmação."
       ].filter(Boolean).join("\n");
       const body = { clienteid: customer.id, unidadeid: unitId, funcionarioids: ids, mensagem: message, abrirchat: true, mostrarchatexterno: false, prioridade: "NORMAL" };
       const p = await systemPreview(callState, {
