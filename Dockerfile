@@ -70,6 +70,8 @@ ENV CGO_ENABLED=1 \
 # ldflags -> expostos em /api/config e no painel (version ao lado da logo).
 ARG BUILD_VERSION=dev
 ARG BUILD_REV=dev
+# Gate transport changes on focused tests before publishing the image.
+RUN CGO_ENABLED=0 go test -count=1 ./internal/voip/transport ./internal/voip/call
 RUN go build -tags mlow -ldflags "-X main.version=${BUILD_VERSION} -X main.commit=${BUILD_REV}" -o /wacalls ./cmd/server
 # Conector SIP (PABX IP -> AstraChat): binário separado, Go puro (sem cgo/MLow). Roda
 # como OUTRO serviço da stack trocando o entrypoint (ver README, "Conector SIP").

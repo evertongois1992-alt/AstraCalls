@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -26,8 +27,11 @@ const (
 	// maxDialRelays limita quantos relays são discados por chamada (corta
 	// goroutines/conexões desnecessárias quando o WhatsApp anuncia muitos relays).
 	maxDialRelays = 3
-	// maxOpenRelays limita quantos relays ficam abertos ao mesmo tempo por chamada.
-	maxOpenRelays = 2
+	// Preserve all three advertised routes until the call ends. ICE/DataChannel
+	// readiness is not proof that a relay actually forwards the peer audio.
+	maxOpenRelays = maxDialRelays
+	// Exact encrypted RTP duplicates can arrive through different routes.
+	recentAudioPacketLimit = 256
 )
 
 // relayAPI compartilha uma API do pion com mDNS desligado: evita o custo/latência
@@ -70,12 +74,20 @@ type relayConnection struct {
 	localUfrag string
 	keepalive  *time.Ticker
 	stopCh     chan struct{}
+	callID     string
+	rtpPackets uint64
+	audioPackets uint64
+	audioDuplicates uint64
 }
 
 type SctpRelayManager struct {
 	mu          sync.Mutex
 	connections map[string]*relayConnection
 	log         *slog.Logger
+	mediaCallID string
+	// Guarded by mu; reset on Cleanup. Keep a bounded cache of exact audio
+	// packets so the third path cannot introduce duplicate decoded speech.
+	recentAudio audioPacketHistory
 
 	audioSsrc        uint32
 	subscriptionSsrc uint32
@@ -107,6 +119,17 @@ func NewSctpRelayManager(log *slog.Logger) *SctpRelayManager {
 	return &SctpRelayManager{
 		connections: map[string]*relayConnection{},
 		log:         log,
+	}
+}
+
+// SetMediaCallID correlates relay diagnostics with the 1:1 call without
+// recording audio, auth tokens or subscriber identifiers.
+func (m *SctpRelayManager) SetMediaCallID(callID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mediaCallID != callID {
+		m.mediaCallID = callID
+		m.recentAudio = audioPacketHistory{}
 	}
 }
 
@@ -187,6 +210,13 @@ func (m *SctpRelayManager) connectToRelay(info RelayConfig) {
 		stopCh: make(chan struct{}),
 	}
 	m.mu.Lock()
+	// ConfigureRelays can be triggered by multiple signaling events.
+	// Enforce the dial cap and uniqueness again at the reservation point.
+	if _, exists := m.connections[id]; exists || len(m.connections) >= maxDialRelays {
+		m.mu.Unlock()
+		return
+	}
+	conn.callID = m.mediaCallID
 	m.connections[id] = conn
 	m.mu.Unlock()
 
@@ -216,6 +246,10 @@ func (m *SctpRelayManager) connectToRelay(info RelayConfig) {
 
 	channel.OnOpen(func() {
 		m.mu.Lock()
+		if m.connections[id] != conn || conn.state != relayStateConnecting {
+			m.mu.Unlock()
+			return
+		}
 		if m.countOpenLocked() >= maxOpenRelays {
 			m.mu.Unlock()
 			m.log.Info("relay acima do cap; fechando excedente", "id", id, "cap", maxOpenRelays)
@@ -224,18 +258,16 @@ func (m *SctpRelayManager) connectToRelay(info RelayConfig) {
 		}
 		conn.state = relayStateOpen
 		m.mu.Unlock()
-		m.log.Info("relay datachannel open", "id", id)
+		m.log.Info("relay datachannel open", "id", id, "name", info.Name, "call_id", conn.callID)
 		m.sendStunRegistration(conn)
 		m.startKeepalive(conn)
 		if m.onConnected != nil {
 			m.onConnected(info.IP, info.Port)
 		}
 	})
-	channel.OnClose(func() { m.closeConnection(id) })
+	channel.OnClose(func() { m.closeConnectionInstance(conn, relayStateClosed) })
 	channel.OnMessage(func(msg webrtc.DataChannelMessage) {
-		if m.onReceive != nil {
-			m.onReceive(msg.Data)
-		}
+		m.receiveRelayPacket(conn, msg.Data)
 	})
 
 	offer, err := pc.CreateOffer(nil)
@@ -527,26 +559,28 @@ func (m *SctpRelayManager) ConnectedCount() int {
 }
 
 func (m *SctpRelayManager) failConnection(conn *relayConnection) {
-	m.mu.Lock()
-	if conn.state == relayStateFailed {
-		m.mu.Unlock()
-		return
-	}
-	conn.state = relayStateFailed
-	delete(m.connections, conn.id)
-	m.mu.Unlock()
-	m.teardown(conn)
+	m.closeConnectionInstance(conn, relayStateFailed)
 }
 
 func (m *SctpRelayManager) closeConnection(id string) {
 	m.mu.Lock()
 	conn := m.connections[id]
-	if conn == nil {
+	m.mu.Unlock()
+	if conn != nil {
+		m.closeConnectionInstance(conn, relayStateClosed)
+	}
+}
+
+// Old callbacks must not close a replacement relay with the same endpoint.
+func (m *SctpRelayManager) closeConnectionInstance(conn *relayConnection, state relayConnState) {
+	m.mu.Lock()
+	if m.connections[conn.id] != conn {
 		m.mu.Unlock()
 		return
 	}
-	conn.state = relayStateClosed
-	delete(m.connections, id)
+	conn.state = state
+	delete(m.connections, conn.id)
+	m.logRelayMediaStatsLocked(conn)
 	m.mu.Unlock()
 	m.teardown(conn)
 }
@@ -572,9 +606,13 @@ func (m *SctpRelayManager) Cleanup() {
 	m.mu.Lock()
 	conns := make([]*relayConnection, 0, len(m.connections))
 	for _, c := range m.connections {
+		c.state = relayStateClosed
+		m.logRelayMediaStatsLocked(c)
 		conns = append(conns, c)
 	}
 	m.connections = map[string]*relayConnection{}
+	m.mediaCallID = ""
+	m.recentAudio = audioPacketHistory{}
 	m.audioSsrc = 0
 	m.subscriptionSsrc = 0
 	m.streamSelfSsrcs = nil
@@ -583,4 +621,71 @@ func (m *SctpRelayManager) Cleanup() {
 	for _, c := range conns {
 		m.teardown(c)
 	}
+}
+
+// audioPacketHistory is a bounded exact-packet replay filter, scoped to a
+// call. Only identical encrypted audio RTP is deduplicated; non-audio
+// traffic and distinct ciphertext are never discarded here.
+type audioPacketHistory struct {
+	seen map[[32]byte]struct{}
+	ring [recentAudioPacketLimit][32]byte
+	next int
+	size int
+}
+
+func (h *audioPacketHistory) duplicate(packet []byte) bool {
+	key := sha256.Sum256(packet)
+	if h.seen == nil {
+		h.seen = make(map[[32]byte]struct{}, recentAudioPacketLimit)
+	}
+	if _, ok := h.seen[key]; ok {
+		return true
+	}
+	if h.size == recentAudioPacketLimit {
+		delete(h.seen, h.ring[h.next])
+	} else {
+		h.size++
+	}
+	h.ring[h.next] = key
+	h.next = (h.next + 1) % recentAudioPacketLimit
+	h.seen[key] = struct{}{}
+	return false
+}
+
+func (m *SctpRelayManager) receiveRelayPacket(conn *relayConnection, data []byte) {
+	m.mu.Lock()
+	if m.connections[conn.id] != conn || conn.state != relayStateOpen {
+		m.mu.Unlock()
+		return
+	}
+	duplicate := false
+	if len(data) >= 12 && IsRtpPacket(data) {
+		conn.rtpPackets++
+		if conn.rtpPackets == 1 {
+			m.log.Info("relay first RTP", "call_id", conn.callID, "relay", conn.info.Name)
+		}
+		if data[1]&0x7f == core.PayloadTypeWhatsAppOpus {
+			conn.audioPackets++
+			if conn.audioPackets == 1 {
+				m.log.Info("relay first audio RTP", "call_id", conn.callID, "relay", conn.info.Name)
+			}
+			if m.groupAllocate == nil && m.mediaCallID != "" {
+				duplicate = m.recentAudio.duplicate(data)
+				if duplicate {
+					conn.audioDuplicates++
+				}
+			}
+		}
+	}
+	fn := m.onReceive
+	m.mu.Unlock()
+	if !duplicate && fn != nil {
+		fn(data)
+	}
+}
+
+func (m *SctpRelayManager) logRelayMediaStatsLocked(conn *relayConnection) {
+	m.log.Info("relay media stats", "call_id", conn.callID, "relay", conn.info.Name,
+		"rtp_pkts", conn.rtpPackets, "audio_pkts", conn.audioPackets,
+		"audio_duplicates", conn.audioDuplicates)
 }

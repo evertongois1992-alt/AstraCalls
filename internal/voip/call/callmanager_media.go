@@ -100,7 +100,9 @@ func (m *CallManager) startMediaSendLoopLocked() {
 	stop := make(chan struct{})
 	m.sendLoopStop = stop
 	frameSize := m.codec.FrameSize()
+	call := m.currentCall
 	go func() {
+		var rxWatch mediaReceiveWatch
 		ticker := time.NewTicker(60 * time.Millisecond)
 		defer ticker.Stop()
 		silence := make([]float32, frameSize)
@@ -111,6 +113,26 @@ func (m *CallManager) startMediaSendLoopLocked() {
 			case <-ticker.C:
 			}
 			m.mu.Lock()
+			if m.currentCall != call || m.sendLoopStop != stop || call == nil || call.IsEnded() {
+				m.mu.Unlock()
+				return
+			}
+			if call.MediaType == core.CallMediaTypeAudio && call.GroupJid == "" {
+				frames := atomic.LoadUint64(&m.recvDiagN)
+				attempt, recovered := rxWatch.tick(time.Now(), frames, m.held || call.StateData.PeerAudioMuted)
+				if recovered {
+					m.log.Info("peer audio reception resumed", "call_id", call.CallID, "decoded_frames", frames)
+				}
+				if attempt > 0 {
+					m.log.Warn("peer audio gap; refreshing relay subscriptions",
+						"call_id", call.CallID, "attempt", attempt, "open_relays", m.relay.ConnectedCount(),
+						"rtp_pkts", atomic.LoadUint64(&m.rtpRecvN), "audio_pkts", atomic.LoadUint64(&m.audioRtpN),
+						"decoded_frames", frames, "srtp_errors", atomic.LoadUint64(&m.unprotectErrN))
+					// Retain every working route; renew allocation/subscriptions
+					// on all open paths. No extra call or destructive redial.
+					m.relay.ResendSubscriptions()
+				}
+			}
 			if m.codec == nil || m.rtpSession == nil || m.srtpSession == nil || !m.relay.HasConnection() {
 				m.mu.Unlock()
 				continue

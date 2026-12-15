@@ -3,6 +3,7 @@ package call
 import (
 	"math"
 	"sync/atomic"
+	"time"
 
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/transport"
@@ -74,6 +75,13 @@ func (m *CallManager) connectRelays(endpoints []core.RelayEndpoint) {
 		return
 	}
 	m.mu.Lock()
+	if m.currentCall == nil || m.currentCall.IsEnded() {
+		m.mu.Unlock()
+		return
+	}
+	if diagnostic, ok := m.relay.(interface{ SetMediaCallID(string) }); ok {
+		diagnostic.SetMediaCallID(m.currentCall.CallID)
+	}
 	m.relay.SetSsrc(m.selfSsrc)
 	m.relay.SetSubscriptionSsrc(firstSsrc(m.peerSsrcs))
 	m.mu.Unlock()
@@ -133,4 +141,31 @@ func (m *CallManager) logMediaStatsLocked() {
 	m.log.Info("call media stats (entrada)", "call_id", callID, "rtp_pkts", rtp, "audio_pkts", audio,
 		"srtp_errors", unprot, "decoded_frames", decoded, "peer_rms", math.Round(rms*10000)/10000,
 		"accepted_by", m.acceptedByJid)
+}
+
+// mediaReceiveWatch distinguishes missing decoded frames from quiet audio.
+// A quiet or muted peer can be legitimate, so recovery is bounded and never
+// hangs up or places another call. Progress re-arms the watch for a new gap.
+type mediaReceiveWatch struct {
+	lastFrames uint64
+	lastProgress time.Time
+	attempts int
+}
+
+func (w *mediaReceiveWatch) tick(now time.Time, frames uint64, paused bool) (attempt int, recovered bool) {
+	if w.lastProgress.IsZero() || paused || frames != w.lastFrames {
+		recovered = !paused && frames != w.lastFrames && w.attempts > 0
+		w.lastFrames = frames
+		w.lastProgress = now
+		w.attempts = 0
+		return 0, recovered
+	}
+	// Three subscription refreshes during a continuous gap, on all open
+	// relays. Do not repeatedly re-register for an indefinitely muted peer.
+	delays := [...]time.Duration{3 * time.Second, 7 * time.Second, 12 * time.Second}
+	if w.attempts < len(delays) && now.Sub(w.lastProgress) >= delays[w.attempts] {
+		w.attempts++
+		return w.attempts, false
+	}
+	return 0, false
 }
