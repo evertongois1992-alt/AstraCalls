@@ -4,7 +4,8 @@ import { OPENAI_MODEL, OPENAI_BACKEND_MODEL, OPENAI_VOICE } from "./openai-confi
 
 const ENDPOINT = "wss://api.openai.com/v1/live/sessions";
 const OPEN = WebSocket.OPEN;
-const AUDIO_IDLE_MS = 500;
+const AUDIO_IDLE_MS = 650;
+const TURN_FALLBACK_MS = 2500;
 const makeId = () => crypto.randomUUID();
 
 export function normalizeSchema(schema) {
@@ -37,8 +38,8 @@ function liveInstructions() {
     "Interruption policy: quando a pessoa falar, pare de falar e escute. Não dispute a fala nem repita uma pergunta que já foi respondida.",
     "Delegation policy:",
     "Backend tools: localizar clientes, confirmar identidade, consultar saldos, investigar pagamentos, calcular negociações, preparar e confirmar promessas, encaminhar exceções e encerrar ligações.",
-    "Delegate to the backend when: a resposta depender de cadastro, dívida, valores, pagamentos, datas, parcelas ou qualquer ação no sistema. Aguarde o resultado verificado.",
-    "Do not delegate when: for apenas uma saudação ou uma pergunta simples de esclarecimento.",
+    "Delegate to the backend when: a pessoa pedir informações de cadastro, dívida, valores, pagamentos, datas ou parcelas, ou quando for necessário executar qualquer ação no sistema. Aguarde o resultado verificado.",
+    "Do not delegate when: a pessoa apenas cumprimentar, fizer conversa simples ou precisar esclarecer o que está pedindo.",
     "Se o resultado de uma ferramenta vier com scheduling SILENT, não repita a pergunta nem narre a investigação; continue ouvindo. Se vier WHEN_IDLE, espere a pessoa terminar de falar antes de comunicar o resultado.",
     "Nunca invente dados, prometa descontos, confirme acordos ou diga que registrou algo sem confirmação do backend. Se houver dúvida, pergunte com naturalidade."
   ].join("\n");
@@ -61,7 +62,7 @@ export function connectOpenAILive({
       return;
     }
     let ready = false, closing = false, settled = false, finalized = false;
-    let closeTimer = null, startTimer = null, audioIdle = null;
+    let closeTimer = null, startTimer = null, audioIdle = null, turnFallback = null;
     let validationError = null, lastOutputAt = 0;
     const toolGroups = new Map();
     const callGroups = new Map();
@@ -88,8 +89,17 @@ export function connectOpenAILive({
     };
     const finishAudio = () => {
       clearTimeout(audioIdle);
+      clearTimeout(turnFallback);
       audioIdle = null;
+      turnFallback = null;
       emit({ serverContent: { generationComplete: true, turnComplete: true } });
+    };
+    const scheduleTurnFallback = () => {
+      clearTimeout(turnFallback);
+      turnFallback = setTimeout(() => {
+        if (!lastOutputAt || Date.now() - lastOutputAt >= AUDIO_IDLE_MS) finishAudio();
+      }, TURN_FALLBACK_MS);
+      turnFallback.unref?.();
     };
     const getGroup = delegationId => {
       const id = delegationId || "default";
@@ -183,7 +193,7 @@ export function connectOpenAILive({
           input: !probe && opening ? [{
             type: "message",
             role: "developer",
-            content: [{ type: "input_text", text: "Cumprimente a pessoa agora em português brasileiro, apresente-se como assistente virtual do Grupo Top, diga exatamente: " + String(opening).replace(/[<>]/g, "").slice(0, 1200) + ". Em seguida, pare e escute. Continue em português brasileiro até a pessoa falar." }]
+            content: [{ type: "input_text", text: String(opening).replace(/[<>]/g, "").slice(0, 1200) + " Continue em português brasileiro. Depois de cumprir essa orientação inicial, pare e escute a pessoa." }]
           }] : [],
           delegation: {
             type: "responses",
@@ -220,6 +230,7 @@ export function connectOpenAILive({
         finalized = true;
         clearTimeout(closeTimer);
         clearTimeout(audioIdle);
+        clearTimeout(turnFallback);
         closing = true;
         try { ws.close(); } catch {}
         return;
@@ -244,6 +255,8 @@ export function connectOpenAILive({
         emit({ serverContent: { outputTranscription: { text: event.delta } } });
       } else if (event.type === "session.output_audio.delta" && event.delta) {
         lastOutputAt = Date.now();
+        clearTimeout(turnFallback);
+        turnFallback = null;
         emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: event.delta, mimeType: "audio/pcm;rate=16000" } }] } } });
         clearTimeout(audioIdle);
         audioIdle = setTimeout(finishAudio, AUDIO_IDLE_MS);
@@ -262,11 +275,12 @@ export function connectOpenAILive({
           if (group.items.length) {
             emit({ toolCall: { functionCalls: group.items } });
             maybeContinue(group);
-            if (!lastOutputAt || Date.now() - lastOutputAt >= AUDIO_IDLE_MS) finishAudio();
           } else {
             toolGroups.delete(group.id);
-            if (!lastOutputAt || Date.now() - lastOutputAt >= AUDIO_IDLE_MS) finishAudio();
           }
+          // A completed Responses delegation is not proof that GPT-Live has spoken.
+          // Wait for Live audio; use a fallback only if no audio follows at all.
+          if (!lastOutputAt || Date.now() - lastOutputAt >= AUDIO_IDLE_MS) scheduleTurnFallback();
         } else if (nested.type === "response.failed" || nested.type === "response.incomplete") {
           const err = new Error("O backend de negociação da OpenAI não concluiu a tarefa.");
           callbacks.onerror?.(err);
@@ -291,6 +305,7 @@ export function connectOpenAILive({
       clearTimeout(startTimer);
       clearTimeout(closeTimer);
       clearTimeout(audioIdle);
+      clearTimeout(turnFallback);
       if (!settled) fail(new Error("A conexão com a OpenAI foi encerrada antes de iniciar."));
       if (ready) callbacks.onclose?.();
     });

@@ -90,6 +90,8 @@ test("GPT-Live starts with the official session protocol, backend delegation and
   assert.equal(socket.sent[0].session.input[0].role, "developer");
   assert.equal(socket.sent[0].session.input[0].content[0].type, "input_text");
   assert.match(socket.sent[0].session.input[0].content[0].text, /Olá, tudo bem/);
+  assert.match(socket.sent[0].session.input[0].content[0].text, /Fale agora só esta frase/);
+  assert.doesNotMatch(socket.sent[0].session.input[0].content[0].text, /diga exatamente:/);
   socket.server({ type: "session.started", session: { id: "live-test" } });
   const session = await pending;
   assert.equal(socket.sent.length, 1);

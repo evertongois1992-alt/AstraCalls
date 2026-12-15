@@ -203,7 +203,7 @@ async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
     }
     if (fc.name === "update_payment_investigation") {
       const item = { id: fc.id, name: fc.name, response };
-      if (sourceTurn?.completed || !sourceTurn || sourceTurn !== callState.turnGate.current) {
+      if (callState.test?.provider === "openai" || sourceTurn?.completed || !sourceTurn || sourceTurn !== callState.turnGate.current) {
         sendInvestigationResult(gemini, callState, sourceTurn, item);
       } else sourceTurn.deferred.push(item);
       return;
