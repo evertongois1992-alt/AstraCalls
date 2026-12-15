@@ -45,7 +45,9 @@ test("promessa: teto no saldo, data, prazo, duplicidade, pedido em revisão", ()
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "19/12" }).code, "BAD_DATE");
   assert.equal(validatePromise({ ...base, amount: 80, dueDate: "2026-12-19", options: { ...opts, partial_payment_allowed: false } }).code, "PARTIAL_NOT_ALLOWED");
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "PENDENTE" }] }).code, "PENDING_EXISTS");
-  assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "QUEBRADA" }, { order_id: "o1", status: "QUEBRADA" }] }).code, "PROMISE_LIMIT");
+  assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "CUMPRIDA" }, { order_id: "o1", status: "CUMPRIDA" }] }).code, "PROMISE_LIMIT");
+  // regra de 15/12: acordo quebrado só com o gerente
+  assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "QUEBRADA" }] }).code, "BROKEN_AGREEMENT");
   assert.equal(validatePromise({ ...base, order: { ...order, investigation: true }, amount: 100, dueDate: "2026-12-19" }).code, "ORDER_UNDER_REVIEW");
   assert.equal(validatePromise({ ...base, order: { ...order, awaiting_settlement: true }, amount: 100, dueDate: "2026-12-19" }).code, "NOT_DUE");
   assert.equal(validatePromise({ ...base, order: { ...order, eligibility: "promise_active" }, amount: 100, dueDate: "2026-12-19" }).code, "PENDING_EXISTS");
@@ -142,21 +144,71 @@ test("negociação: 30 dias, duas partes exatas e vencimento no próximo mês", 
   assert.equal(buildNegotiationOffer({ ...base, kind: "FULL", firstDueDate: "2027-01-14" }).code, "FIRST_DATE_OUTSIDE_LIMIT");
   const p = buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstDueDate: "2026-12-31" });
   assert.deepEqual(p.payments, [{ amount: 118.21, due_date: "2026-12-31" }, { amount: 118.20, due_date: "2027-01-31" }]);
-  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstAmount: 50 }).code, "ENTRY_OUTSIDE_LIMIT");
+  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstAmount: 50 }).code, "ENTRY_BELOW_MINIMUM");
   assert.equal(buildNegotiationOffer({ ...base, kind: "FULL", firstDueDate: "2026-12-32" }).code, "BAD_DATE");
   assert.equal(buildNegotiationOffer({ ...base, kind: "FULL", disputed: true }).code, "NOT_COLLECTIBLE");
 });
-test("negociação mensal: R$200, teto de seis somente no teste e saldo residual", () => {
-  const base = { order: { id: "o1", balance: 1200, eligibility: "collectible" }, today: "2026-12-14",
-    options: allowedPaymentOptions({}, { test: true }), promisesStatus: "ok", existingPromises: [] };
-  assert.equal(buildNegotiationOffer({ ...base, kind: "MONTHLY", monthlyAmount: 100 }).code, "AMOUNT_OUTSIDE_LIMIT");
-  const p = buildNegotiationOffer({ ...base, kind: "MONTHLY", monthlyAmount: 200, firstDueDate: "2026-12-31" });
-  assert.equal(p.payments.length, 6);
-  assert.equal(p.payments.reduce((a, x) => a + x.amount, 0), 1200);
-  assert.equal(p.payments[2].due_date, "2027-02-28");
-  assert.equal(buildNegotiationOffer({ ...base, order: { ...base.order, balance: 2400 }, kind: "MONTHLY", monthlyAmount: 200 }).code, "TERM_OUTSIDE_LIMIT");
-  assert.equal(buildNegotiationOffer({ ...base, options: allowedPaymentOptions({}), kind: "MONTHLY", monthlyAmount: 200 }).code, "MONTHLY_REQUIRES_REVIEW");
-  assert.equal(buildNegotiationOffer({ ...base, order: { ...base.order, eligibility: "promise_active" }, kind: "TWO_PAYMENTS" }).code, "NOT_COLLECTIBLE");
+
+test("regra 15/12 — entrada: mínimo = maior entre 30% e R$ 100; começa pela metade; restante em até 60 dias", () => {
+  const base = { order: { id: "o1", balance: 412.90, eligibility: "collectible" }, today: "2026-12-15",
+    options: allowedPaymentOptions({}), promisesStatus: "ok", existingPromises: [] };
+  const half = buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstDueDate: "2026-12-20" });
+  assert.equal(half.payments[0].amount, 206.45); // inteligente: começa pela metade
+  assert.equal(half.min_entry, 123.87);          // 30% de 412,90
+  const min = buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstDueDate: "2026-12-20", firstAmount: 123.87, secondDueDate: "2027-02-03" });
+  assert.deepEqual(min.payments, [{ amount: 123.87, due_date: "2026-12-20" }, { amount: 289.03, due_date: "2027-02-03" }]);
+  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstAmount: 123.86 }).code, "ENTRY_BELOW_MINIMUM");
+  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstDueDate: "2026-12-20", secondDueDate: "2027-02-14" }).code, "SECOND_DATE_OUTSIDE_LIMIT"); // 61 dias
+  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstDueDate: "2026-12-20", secondDueDate: "2027-02-13" }).ok, true);  // 60 dias
+  // saldo pequeno: R$ 100 de entrada já é tudo -> pagamento único
+  assert.equal(buildNegotiationOffer({ ...base, order: { ...base.order, balance: 90 }, kind: "TWO_PAYMENTS" }).code, "USE_FULL");
+  // R$ 100 vale quando 30% é menos que isso
+  assert.equal(buildNegotiationOffer({ ...base, order: { ...base.order, balance: 250 }, kind: "TWO_PAYMENTS", firstAmount: 99.99 }).min_entry, 100);
+});
+
+test("regra 15/12 — tudo entre 31 e 60 dias sem entrada vai para análise", () => {
+  const base = { order: { id: "o1", balance: 412.90, eligibility: "collectible" }, today: "2026-12-15",
+    options: allowedPaymentOptions({}), promisesStatus: "ok", existingPromises: [] };
+  const r = buildNegotiationOffer({ ...base, kind: "FULL", firstDueDate: "2027-02-03" });
+  assert.equal(r.code, "FIRST_DATE_OUTSIDE_LIMIT");
+  assert.match(r.message, /mandar a proposta para análise/);
+  assert.equal(buildNegotiationOffer({ ...base, kind: "FULL", firstDueDate: "2027-01-14" }).ok, true); // 30 dias
+});
+
+test("regra 15/12 — parcelamento: até 3x sem juros, mínimo R$ 100, primeira em 7 dias, tudo em 90", () => {
+  for (const test of [false, true]) { // mesma regra no teste e na produção
+    const base = { order: { id: "o1", balance: 412.90, eligibility: "collectible" }, today: "2026-12-15",
+      options: allowedPaymentOptions({}, { test }), promisesStatus: "ok", existingPromises: [] };
+    const p = buildNegotiationOffer({ ...base, kind: "MONTHLY", firstDueDate: "2026-12-22" });
+    assert.deepEqual(p.payments, [{ amount: 137.64, due_date: "2026-12-22" }, { amount: 137.63, due_date: "2027-01-22" }, { amount: 137.63, due_date: "2027-02-22" }]);
+    assert.equal(p.payments.reduce((a, x) => Math.round((a + x.amount) * 100) / 100, 0), 412.90);
+    assert.equal(buildNegotiationOffer({ ...base, kind: "MONTHLY", firstDueDate: "2026-12-23" }).code, "FIRST_DATE_OUTSIDE_LIMIT"); // 8 dias
+    assert.equal(buildNegotiationOffer({ ...base, kind: "MONTHLY", monthlyAmount: 100 }).code, "TERM_OUTSIDE_LIMIT"); // seriam 5
+    assert.equal(buildNegotiationOffer({ ...base, kind: "MONTHLY", monthlyAmount: 99 }).code, "AMOUNT_OUTSIDE_LIMIT");
+    assert.equal(buildNegotiationOffer({ ...base, kind: "MONTHLY", monthlyAmount: 210 }).payments.length, 2);
+    assert.equal(buildNegotiationOffer({ ...base, order: { ...base.order, balance: 150 }, kind: "MONTHLY" }).code, "USE_TWO_PAYMENTS");
+  }
+});
+
+test("regra 15/12 — um acordo por cliente; acordo quebrado só com o gerente (pagar tudo hoje pode)", () => {
+  const base = { order: { id: "o1", balance: 412.90, eligibility: "collectible" }, today: "2026-12-15",
+    options: allowedPaymentOptions({}), promisesStatus: "ok" };
+  const broken = [{ order_id: "o1", status: "QUEBRADA", due_date: "2026-11-30" }];
+  assert.equal(buildNegotiationOffer({ ...base, existingPromises: broken, kind: "TWO_PAYMENTS" }).code, "BROKEN_AGREEMENT");
+  assert.equal(buildNegotiationOffer({ ...base, existingPromises: broken, kind: "FULL", firstDueDate: "2026-12-20" }).code, "BROKEN_AGREEMENT");
+  assert.equal(buildNegotiationOffer({ ...base, existingPromises: broken, kind: "FULL" }).ok, true); // hoje
+  const overdueElsewhere = [{ order_id: "o9", status: "PENDENTE", due_date: "2026-12-01" }];
+  assert.equal(buildNegotiationOffer({ ...base, existingPromises: overdueElsewhere, kind: "MONTHLY" }).code, "BROKEN_AGREEMENT");
+  const activeElsewhere = [{ order_id: "o9", status: "PENDENTE", due_date: "2026-12-20" }];
+  assert.equal(buildNegotiationOffer({ ...base, existingPromises: activeElsewhere, kind: "TWO_PAYMENTS" }).code, "ACTIVE_AGREEMENT");
+  assert.equal(buildNegotiationOffer({ ...base, existingPromises: [], acceptedOrderId: "o9", kind: "TWO_PAYMENTS" }).code, "ACTIVE_AGREEMENT"); // aceito nesta ligação
+  assert.equal(buildNegotiationOffer({ ...base, existingPromises: [{ order_id: "o9", status: "QUEBRADA" }], kind: "TWO_PAYMENTS" }).ok, true); // quebra antiga em outro pedido não trava
+});
+
+test("'três parcelas sem juros' de uma proposta calculada não aciona a regra de desconto", () => {
+  const cs = { negotiationQuote: { kind: "MONTHLY" }, verifiedCustomer: { id: "c" } };
+  assert.deepEqual(checkModelSpeech("Dá pra fazer em três parcelas sem juros de cento e trinta e sete.", cs).map(v => v.id), []);
+  assert.deepEqual(checkModelSpeech("Posso tirar os juros pra você.", {}).map(v => v.id), ["discount"]);
 });
 test("vigia permite condição calculada, mas não ameaça benefícios sociais ou bloqueio", () => {
   const st = { verifiedCustomer: {}, negotiationQuote: { ok: true } };

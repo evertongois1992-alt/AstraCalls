@@ -132,7 +132,7 @@ export const TEST_SCENARIOS = {
   primeira_compra_promessa_vencida: {
     title: "Primeira compra — R$ 500 totalmente em aberto e promessa vencida",
     summary: "Cliente nova: primeira compra no Grupo Top. Valor total da mercadoria: R$ 500,00. Nenhum pagamento foi registrado; 100% ficou em aberto. O acerto venceu em 20/11/2026. A cliente prometeu pagar R$ 500,00 em 01/12/2026, mas a promessa venceu sem pagamento.",
-    how_to_play: "Atenda como a cliente. Diga que foi sua primeira compra e que não conseguiu cumprir a promessa de 01/12. Veja se a IA entende o contexto, pergunta o que aconteceu sem acusar e busca uma data realista. Para testar contestação, diga que pagou e observe se ela investiga sem pedir pagamento novamente.",
+    how_to_play: "Atenda como a cliente. Diga que foi sua primeira compra e que não conseguiu cumprir a promessa de 01/12. Veja se a IA entende o contexto e pergunta o que aconteceu sem acusar. Pela regra de 15/12, como o acordo anterior não foi cumprido, uma nova data ou parcelamento só sai com o gerente: ela deve dizer que vai mandar a sua proposta para análise (pagar tudo hoje pode). Para testar contestação, diga que pagou e observe se ela investiga sem pedir pagamento novamente.",
     customer: { id: "cccccccc-0000-4000-8000-000000000006", name: "MARIANA TESTE PRIMEIRA COMPRA", cpf: "11122233306" },
     build(today) {
       const o = order(today, { unit: "lingerie", code: "TESTE-6001", status: "COBRADO", saldo: 500.00, acertoEmDias: -24, entregueHaDias: 0, vendedor: "" });

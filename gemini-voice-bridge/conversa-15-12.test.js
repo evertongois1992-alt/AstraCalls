@@ -38,11 +38,11 @@ test("erro 05: 'tudo em 3/2' vira contraproposta: metade em 3/1 e o resto em 3/2
   const p = buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", secondDueDate: "2027-02-03" });
   assert.equal(p.ok, true);
   assert.deepEqual(p.payments, [{ amount: 206.45, due_date: "2027-01-03" }, { amount: 206.45, due_date: "2027-02-03" }]);
-  assert.match(prompt, /Não vá ao gerente ainda\. Contraproponha metade um mês antes e o resto na data dela/);
+  assert.match(prompt, /Não vá ao gerente ainda\. Contraproponha uma entrada antes e o resto na data dela/);
   // data perto demais: dá para quitar tudo nela
   assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", secondDueDate: "2027-01-05" }).code, "USE_FULL");
-  // regra de dinheiro continua no código: primeira parte além de 30 dias é recusada
-  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", secondDueDate: "2027-03-30" }).code, "FIRST_DATE_OUTSIDE_LIMIT");
+  // regra de dinheiro continua no código: restante além de 60 dias é recusado
+  assert.notEqual(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", secondDueDate: "2027-03-30" }).ok, true);
 });
 
 test("erro 06: gerente só depois de pelo menos uma contraproposta recusada", () => {

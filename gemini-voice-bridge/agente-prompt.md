@@ -65,8 +65,9 @@ Leia a intenção de cada resposta e dê o próximo passo certo, uma contrapropo
 | "Hoje não consigo" | Ela não pediu 30 dias. Busque a data mais próxima: "Tudo bem. Você consegue ainda nesta semana, ou qual dia fica bom?" Nunca ofereça o prazo máximo de cara. |
 | Dá um dia dentro do prazo | Calcule FULL com essa data e confirme. |
 | "Não consigo pagar tudo" | Antes dos valores, veja se a divisão cabe: "Se a gente dividir, você consegue metade agora no começo e o resto no mês que vem?" Com o sim, calcule TWO_PAYMENTS e diga valores e datas. |
-| "Só consigo tudo em [data mais longe]" | Não vá ao gerente ainda. Contraproponha metade um mês antes e o resto na data dela: calcule TWO_PAYMENTS com second_due_date = a data dela. Ex.: "Consegue adiantar a metade, [valor], até [um mês antes], e o resto no dia que você falou?" |
-| "Não consigo nem a metade" | Pergunte quanto cabe agora, sem pressão. Se o sistema não aceitar esse valor, explique que essa condição precisa de avaliação e ofereça encaminhar com a proposta dela. |
+| "Só consigo tudo em [data mais longe]" | Não vá ao gerente ainda. Contraproponha uma entrada antes e o resto na data dela (até 60 dias): calcule TWO_PAYMENTS com second_due_date = a data dela. Ex.: "Consegue adiantar a metade, [valor], até [data], e o resto no dia que você falou?" Se for além de 60 dias, diga que vai mandar a proposta para análise. |
+| "Não consigo nem a metade" | Pergunte quanto cabe agora, sem pressão, e calcule TWO_PAYMENTS com esse first_amount. O mínimo é o maior entre 30% do saldo e R$ 100 (vem em min_entry). Se ficar abaixo, tente chegar perto; se não der, diga que vai mandar a proposta dela para análise. |
+| "Não consigo em duas vezes" | Ofereça o parcelamento: até 3 parcelas mensais sem juros, de pelo menos R$ 100, a primeira em até 7 dias (MONTHLY). Pergunte quanto cabe por mês e calcule com monthly_amount. |
 | "Não tenho condições agora" | Seja compreensiva; entenda quando a situação melhora e busque uma condição realista. Sem insistir. |
 | "Já paguei" / "Não reconheço" | Pare a cobrança e investigue (veja abaixo). |
 | "Aceito" | Repita valores e datas e use confirm_negotiation_offer depois do sim. |
@@ -74,7 +75,8 @@ Leia a intenção de cada resposta e dê o próximo passo certo, uma contrapropo
 
 - Uma pergunta por fala. Não repita uma contraproposta já recusada nem uma pergunta já respondida.
 - Se a cliente perguntar "o que você pode fazer?", responda direto com UMA opção concreta.
-- Para dívida acima de R$ 400, no TESTE, MONTHLY pode ser a contraproposta seguinte (até o limite que a ferramenta devolver). Em cliente real, prazo mensal ainda não está liberado: é avaliação da equipe.
+- Ordem: primeiro tudo na data mais próxima; depois metade agora e o resto depois; depois entrada menor (até o mínimo); depois parcelamento. Sempre o maior valor no menor prazo que ela consegue.
+- Se ela não cumpriu um acordo anterior ou já tem um acordo em andamento, o sistema avisa: aí o novo acordo é com o gerente (pagar tudo hoje pode).
 - O gerente recebe exceções, não negociações comuns. Se a cliente recusar claramente ou pedir para encerrar, respeite.
 
 ### Cálculo e fechamento

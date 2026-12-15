@@ -401,15 +401,15 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "prepare_negotiation_offer",
-      description: "Calcula uma contraproposta concreta para um único pedido confirmado e cobrável, sem gravar nada. FULL: pagamento integral em até 30 dias. TWO_PAYMENTS: entrada de pelo menos metade e saldo no próximo mês (se a cliente pedir uma data mais longe para o total, mande second_due_date com essa data). MONTHLY: só no teste, valores mensais a partir de R$ 200, prazo provisório de até seis pagamentos. Escolha progressivamente, sempre tentando maior valor e menor prazo viáveis. Informe first_due_date quando a cliente indicar o dia; sem data, use a prévia só para falar dos valores, depois pergunte a data. Retorna pagamentos com valores exatos, sem aprovação financeira. Não leia todas as opções, faça UMA contraproposta.",
+      description: "Calcula uma condição concreta para um único pedido confirmado e cobrável, sem gravar nada; o código valida os limites. FULL: tudo numa data em até 30 dias. TWO_PAYMENTS: entrada (sem first_amount começa pela metade; mínimo = o maior entre 30% do saldo e R$ 100, devolvido em min_entry) em até 30 dias e o restante em até 60 dias (second_due_date = data que a cliente quer para o restante; sem ela, um mês depois). MONTHLY: até 3 parcelas mensais sem juros, de pelo menos R$ 100, a primeira em até 7 dias e tudo em até 90 dias. Um acordo por cliente; acordo anterior não cumprido = só com o gerente. Busque o maior valor no menor prazo: FULL, depois TWO_PAYMENTS pela metade, só então entrada menor, depois MONTHLY. Não leia todas as opções: UMA contraproposta por vez.",
       behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {
         order_ref: { type: "STRING", description: "Referência do pedido confirmado." },
         kind: { type: "STRING", enum: ["FULL", "TWO_PAYMENTS", "MONTHLY"] },
         first_due_date: { type: "STRING", description: "Primeira data escolhida pela cliente, YYYY-MM-DD; omita se ainda não sabe." },
-        second_due_date: { type: "STRING", description: "Só TWO_PAYMENTS: a data que a cliente quer para terminar de pagar (YYYY-MM-DD). O sistema põe a primeira parte um mês antes. Use quando ela pedir para pagar tudo numa data além do prazo." },
-        first_amount: { type: "NUMBER", description: "Entrada maior, quando negociada. Omitir para usar a metade ou valor mensal calculado." },
-        monthly_amount: { type: "NUMBER", description: "Valor mensal da contraproposta, quando MONTHLY." }
+        second_due_date: { type: "STRING", description: "Só TWO_PAYMENTS: a data do restante (YYYY-MM-DD), até 60 dias. Se ela quer pagar tudo numa data além de 30 dias, mande essa data aqui: sem first_due_date, a entrada fica um mês antes." },
+        first_amount: { type: "NUMBER", description: "Entrada que a cliente disse que consegue. Omitir para começar pela metade (TWO_PAYMENTS) ou parcelas iguais (MONTHLY)." },
+        monthly_amount: { type: "NUMBER", description: "MONTHLY: valor mensal que a cliente disse que cabe; o sistema calcula quantas parcelas (até 3). Omitir para o menor número de parcelas." }
       }, required: ["order_ref", "kind"] }
     },
     {
@@ -766,7 +766,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         firstAmount: args.first_amount, monthlyAmount: args.monthly_amount,
         options: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }),
         promisesStatus: account.data_status?.promises, existingPromises: account.promises,
-        disputed: Boolean(callState.paymentClaimDetected || callState.paymentInvestigations?.[order?.ref])
+        disputed: Boolean(callState.paymentClaimDetected || callState.paymentInvestigations?.[order?.ref]),
+        acceptedOrderId: callState.negotiationAccepted ? (account.orders.find(o => o.ref === callState.negotiationAccepted.quote?.orderRef)?.id || null) : null
       });
       if (!offer.ok) return offer;
       callState.negotiationQuote = { ...offer, orderRef: order.ref, createdAt: Date.now(),

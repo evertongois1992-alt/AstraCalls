@@ -482,10 +482,12 @@ test("negociação simulada calcula e confirma sem gravar no BagTop", async () =
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
   const half = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "TWO_PAYMENTS", first_due_date: date }, st);
   assert.equal(half.payments[0].amount, 600);
-  const bad = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 100, first_due_date: date }, st);
+  const bad = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 99, first_due_date: date }, st);
   assert.equal(bad.code, "AMOUNT_OUTSIDE_LIMIT");
-  const quote = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 200, first_due_date: date }, st);
-  assert.equal(quote.payments.length, 6);
+  // regra de 15/12: até 3 parcelas (R$ 200 por mês seriam 6)
+  assert.equal((await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 200, first_due_date: date }, st)).code, "TERM_OUTSIDE_LIMIT");
+  const quote = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 400, first_due_date: date }, st);
+  assert.equal(quote.payments.length, 3);
   assert.equal((await vt.executeVoiceFunction("confirm_negotiation_offer", {}, st)).code, "EXPLICIT_CONSENT_REQUIRED");
   say(st, "Combinado");
   st.lastUserUtteranceAt = Math.max(st.lastUserUtteranceAt, st.negotiationQuote.createdAt + 1);
