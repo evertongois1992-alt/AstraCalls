@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { GoogleGenAI } from "@google/genai";
 import WebSocket from "ws";
+import { OPENAI_MODEL, OPENAI_BACKEND_MODEL, OPENAI_VOICE, normalizeKey, getOpenAIKey, saveOpenAIKey, removeOpenAIKey, selectTestProvider } from "./openai-config.js";
+import { connectOpenAILive, validateOpenAIKey } from "./openai-live.js";
 import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
@@ -263,11 +265,12 @@ async function runCall(callId, meta = {}) {
   let astra;
   let timer;
   let gemini;
+  const useOpenAI = Boolean(callState.test && callState.test.provider === "openai");
+  const openAIKey = useOpenAI ? await getOpenAIKey() : null;
+  if (useOpenAI && !openAIKey) throw new Error("Chave OpenAI não configurada.");
   const connected = meta.mcpConnected === true ? true : await mcpConnected();
   callState.mcpConnected = connected;
-  gemini = await ai.live.connect({
-    model: GEMINI_MODEL,
-    config: {
+  const config = {
       responseModalities: ["AUDIO"],
       ...GEMINI_THINKING_CONFIG,
       systemInstruction: buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target, paymentOptions: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }) }),
@@ -276,8 +279,8 @@ async function runCall(callId, meta = {}) {
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       realtimeInputConfig: { automaticActivityDetection: { disabled: false } }
-    },
-    callbacks: {
+    };
+  const callbacks = {
       onmessage: (message) => {
         if (message.serverContent?.inputTranscription?.text) {
           if (callState.test && callState.lastSpeaker === "model" && callState.modelTurnText) console.log("[TESTE] IA:", callState.modelTurnText);
@@ -285,6 +288,7 @@ async function runCall(callId, meta = {}) {
           appendUserTranscript(callState, message.serverContent.inputTranscription.text);
           if (!callState.userTurnEcho) {
             markUserActivity(callState, callState.lastValidUserTurn);
+            if (useOpenAI && playout.queue.length) playout.interrupt();
           }
           if ((callState.echoCount || 0) > echoBefore) console.warn("Eco provável descartado (a voz da IA voltou pela linha), chamada", callId);
         }
@@ -326,10 +330,12 @@ async function runCall(callId, meta = {}) {
           flushInvestigationResults(gemini, callState, done);
         }
       },
-      onerror: (err) => console.error("Gemini Live:", err.message || err),
-      onclose: (event) => console.log("Gemini Live encerrado:", event?.reason || event?.code)
-    }
-  });
+      onerror: (err) => { console.error(useOpenAI ? "OpenAI Live: falha de sessão" : "Gemini Live:", useOpenAI ? "" : (err.message || err)); if (useOpenAI) scheduleHangup(callId, "openai_error"); },
+      onclose: (event) => { console.log(useOpenAI ? "OpenAI Live encerrado" : "Gemini Live encerrado:", event?.reason || event?.code); if (useOpenAI && active.has(callId)) scheduleHangup(callId, "openai_closed"); }
+  };
+  gemini = useOpenAI
+    ? await connectOpenAILive({ apiKey: openAIKey, systemInstruction: config.systemInstruction, opening: buildOpening({ meta: callState.meta, target }), declarations: getVoiceFunctionDeclarations(), callbacks })
+    : await ai.live.connect({ model: GEMINI_MODEL, config, callbacks });
 
   const astraUrl = new URL("/api/sessions/" + encodeURIComponent(sid) + "/calls/" + encodeURIComponent(callId) + "/ws", ASTRACALLS_BASE_URL);
   astraUrl.protocol = astraUrl.protocol === "https:" ? "wss:" : "ws:";
@@ -355,7 +361,7 @@ async function runCall(callId, meta = {}) {
       if (frame) {
         astra.send(frame, { binary: true });
         callState.lastAssistantPlaybackAt = Date.now();
-      } else if (!state.hangupScheduled && !callState.outcome) {
+      } else if (!useOpenAI && !state.hangupScheduled && !callState.outcome) {
         const action = callState.turnGate.takeAction({
           drained: playout.finished && !playout.playing && playout.queue.length === 0 && astra.bufferedAmount === 0,
           mediaReady,
@@ -371,7 +377,7 @@ async function runCall(callId, meta = {}) {
       }
     }, FRAME_MS);
     callState.turnGate.begin();
-    gemini.sendRealtimeInput({ text: buildOpening({ meta: callState.meta, target }) });
+    if (!useOpenAI) gemini.sendRealtimeInput({ text: buildOpening({ meta: callState.meta, target }) });
   });
   astra.on("message", (data, isBinary) => {
     if (isBinary) {
@@ -400,7 +406,7 @@ async function runCall(callId, meta = {}) {
   });
   astra.on("close", () => closeCall(callId));
   astra.on("error", (err) => { console.error("AstraCalls WS:", err.message); closeCall(callId); });
-  console.log("Gemini Live conectado para chamada", callId, "direção:", callState.meta.direction);
+  console.log(useOpenAI ? "OpenAI Live conectado para chamada" : "Gemini Live conectado para chamada", callId, "direção:", callState.meta.direction);
 }
 function closeCall(id) {
   const s = active.get(id);
@@ -439,11 +445,12 @@ async function answerIncoming(event) {
     const phone = event.phone || event.peer || "";
     let test = null;
     if (inboundTest && Date.now() < inboundTest.until && isTestPhone(phone, TEST_PHONES)) {
-      test = { scenario: inboundTest.scenario, promisesEnabled: inboundTest.promisesEnabled };
+      test = { scenario: inboundTest.scenario, promisesEnabled: inboundTest.promisesEnabled, provider: inboundTest.provider };
       inboundTest = null; // vale para uma ligação só
       console.log("[TESTE] Ligação recebida com cliente simulada:", test.scenario);
     }
-    await runCall(event.id, { direction: "inbound", phone, test });
+    try { await runCall(event.id, { direction: "inbound", phone, test }); }
+    catch (err) { if (test?.provider === "openai") { try { await api("/api/sessions/" + encodeURIComponent(sid) + "/calls/" + encodeURIComponent(event.id), { method: "DELETE" }); } catch {} } throw err; }
   } finally { pendingIncoming.delete(event.id); }
 }
 // Antes de discar, a equipe escolhe QUEM vai receber a ligação. Assim a assistente
@@ -525,8 +532,9 @@ async function startOutboundCall(phone, candidateRef) {
   } finally { capacity.release(); }
   return { ok: true, callId, status: "ringing", customer: displayName(target.name) };
 }
-async function startTestOutbound({ scenario, phoneIndex, promisesEnabled }) {
+async function startTestOutbound({ scenario, phoneIndex, promisesEnabled, provider = "gemini" }) {
   const plan = planTestOutbound({ scenario, phoneIndex, promisesEnabled, phones: TEST_PHONES, today: todayMs() });
+  plan.test.provider = provider;
   if (phoneBusy(plan.phone)) throw new Error("Já existe uma ligação em andamento para o número de teste.");
   if (!capacity.reserve()) throw new Error("Já há " + MAX_CONCURRENT_CALLS + " ligações em andamento. Espere uma terminar.");
   let callId;
@@ -538,7 +546,7 @@ async function startTestOutbound({ scenario, phoneIndex, promisesEnabled }) {
     callId = result?.call?.callId || result?.callId;
     if (!callId) throw new Error("AstraCalls não retornou o identificador da chamada.");
     pendingOutbound.set(callId, { direction: "outbound", phone: plan.phone, target: plan.target, test: plan.test });
-    console.log("[TESTE] Ligação de teste:", scenario, "para", maskPhone(plan.phone));
+    console.log("[TESTE] Ligação de teste:", scenario, "provedor:", provider, "para", maskPhone(plan.phone));
     const id = callId;
     setTimeout(() => { if (pendingOutbound.has(id)) pendingOutbound.delete(id); }, 90000).unref();
   } finally { capacity.release(); }
@@ -573,7 +581,7 @@ async function startSSE() {
           if (event.status === "connected") {
             const meta = pendingOutbound.get(event.id);
             pendingOutbound.delete(event.id);
-            runCall(event.id, meta).catch(err => console.error("Falha ao conectar Gemini à chamada de saída:", err.message));
+            runCall(event.id, meta).catch(async err => { console.error("Falha ao conectar a IA à chamada de saída:", err.message); if (meta.test?.provider === "openai") { try { await api("/api/sessions/" + encodeURIComponent(sid) + "/calls/" + encodeURIComponent(event.id), { method: "DELETE" }); } catch {} } });
           } else if (event.status === "ended") {
             pendingOutbound.delete(event.id);
           }
@@ -675,6 +683,28 @@ async function requestHandler(req, res) {
     }
     if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
   }
+  if (url.pathname === "/test/providers") {
+    res.setHeader("Cache-Control", "no-store");
+    if (!testAuthorized(req)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
+    try {
+      if (req.method === "POST") {
+        const body = JSON.parse(await readBody(req) || "{}");
+        if (body.action === "remove") await removeOpenAIKey();
+        else if (body.action === "save") {
+          const key = normalizeKey(body.api_key);
+          await validateOpenAIKey(key);
+          await saveOpenAIKey(key);
+        } else if (body.action === "test") {
+          const key = await getOpenAIKey();
+          if (!key) return json(res, 400, { ok: false, error: "Configure uma chave primeiro." });
+          await validateOpenAIKey(key);
+        } else return json(res, 400, { ok: false, error: "Ação inválida." });
+      } else if (req.method !== "GET") return json(res, 405, { ok: false, error: "Método inválido." });
+      return json(res, 200, { ok: true, openai_configured: Boolean(await getOpenAIKey()), openai_model: OPENAI_MODEL, openai_backend: OPENAI_BACKEND_MODEL, openai_voice: OPENAI_VOICE, gemini_model: GEMINI_MODEL });
+    } catch {
+      return json(res, 400, { ok: false, error: "Não foi possível configurar ou testar a OpenAI. Confira a chave, créditos, acesso ao GPT-Live e armazenamento protegido." });
+    }
+  }
   if (req.method === "GET" && url.pathname === "/test/scenarios") {
     if (!testAuthorized(req)) return json(res, 403, { ok: false, error: "Acesso não autorizado." });
     return json(res, 200, { ok: true, enabled: TEST_PHONES.length > 0, phones: TEST_PHONES.map(maskPhone), scenarios: listScenarios() });
@@ -690,11 +720,12 @@ async function requestHandler(req, res) {
       const body = JSON.parse(await readBody(req) || "{}");
       if (!TEST_PHONES.length) throw new Error("Modo de teste desligado: falta cadastrar o número de teste (TEST_PHONES) no Coolify.");
       if (!listScenarios().some(s => s.key === body.scenario)) throw new Error("Cenário de teste não encontrado.");
+      const provider = selectTestProvider(body.provider, body.provider === "openai" ? Boolean(await getOpenAIKey()) : false);
       if (url.pathname === "/test/inbound") {
-        inboundTest = { scenario: body.scenario, promisesEnabled: Boolean(body.promises), until: Date.now() + 20 * 60 * 1000 };
+        inboundTest = { scenario: body.scenario, promisesEnabled: Boolean(body.promises), provider, until: Date.now() + 20 * 60 * 1000 };
         return json(res, 200, { ok: true, armed_until_minutes: 20 });
       }
-      return json(res, 200, await startTestOutbound({ scenario: body.scenario, phoneIndex: body.phone_index, promisesEnabled: body.promises }));
+      return json(res, 200, await startTestOutbound({ scenario: body.scenario, phoneIndex: body.phone_index, promisesEnabled: body.promises, provider }));
     } catch (err) {
       return json(res, 400, { ok: false, error: String(err.message || err) });
     }
