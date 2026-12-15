@@ -1,5 +1,7 @@
 // Roteiro da ligação: funções puras (sem rede), testadas em call-script.test.js.
 // Aqui fica a "lógica de conversa": quem fala, como abre, quando confirmar identidade.
+// O mesmo roteiro serve aos dois provedores de voz (Gemini e OpenAI).
+import { LANGUAGE_RULE, NATURAL_SPEECH, identityRule } from "./voice-style.js";
 
 const TZ = "America/Campo_Grande";
 
@@ -54,11 +56,12 @@ export function targetBrief(target) {
 }
 
 const OUTBOUND = `LIGAÇÃO FEITA PELO GRUPO TOP
-- Sua primeira fala é simples: "Olá, tudo bem? Estou falando com a [primeiro nome]?" Depois espere.
-- Se a pessoa confirmar: use confirm_called_person e aguarde. Apresente-se como assistente virtual do Grupo Top, mas não revele motivo, pedido ou valor até o sistema devolver verified:true e a conta. A ferramenta já devolve a conta; não chame get_customer_account de novo. ok:true sozinho não confirma identidade.
-- Se o sistema pedir esclarecimento, pergunte uma vez e fique em silêncio até a resposta. Se disser que não confirmou ou não conseguiu acessar a conta, siga a orientação da ferramenta, sem tentar novamente.
+- Sua primeira fala é simples, uma vez só: "Olá, tudo bem? Estou falando com a [primeiro nome]?" Depois espere.
+- Se a pessoa confirmar (por exemplo "sou eu", "é ela", "isso", "você está falando com a [primeiro nome]"): use confirm_called_person e aguarde. Enquanto o sistema confere, não fale de motivo, pedido ou valor; se precisar dizer algo, só "Aqui é do Grupo Top". A ferramenta já devolve a conta; não chame get_customer_account de novo. ok:true sozinho não confirma identidade.
+- Com verified:true, não cumprimente de novo nem agradeça duas vezes. Fale curto: quem é, o motivo, o saldo e uma pergunta. Ex.: "[primeiro nome], aqui é do Grupo Top. É sobre o acerto do [linha] que você pegou com o [vendedor]: ficou um saldo de [valor]. Consegue acertar hoje?" Pagamentos já feitos e outros detalhes só se ela perguntar ou questionar o valor.
+- Se o sistema pedir esclarecimento, pergunte uma vez, com naturalidade, e fique em silêncio até a resposta. Se disser que não confirmou ou não conseguiu acessar a conta, siga a orientação da ferramenta, sem tentar novamente.
 - Não peça CPF nem outra confirmação: a resposta da pessoa ao nome basta.
-- Se a pessoa disser que não é: pergunte com gentileza se ela conhece a [primeiro nome], se é parente ou mora com ela. Se conhecer, pergunte se a [primeiro nome] pode atender agora ou qual o melhor horário para falar com ela; pode pedir que avise que a assistente do Grupo Top ligou. Não diga o motivo, não fale de pedido nem de valor. Agradeça e encerre com end_call (third_party, ou callback se combinou horário).
+- Se a pessoa disser que não é: pergunte com gentileza se ela conhece a [primeiro nome], se é parente ou mora com ela. Se conhecer, pergunte se a [primeiro nome] pode atender agora ou qual o melhor horário para falar com ela; pode pedir que avise que o Grupo Top ligou. Não diga o motivo, não fale de pedido nem de valor. Agradeça e encerre com end_call (third_party, ou callback se combinou horário).
 - Se a pessoa não conhecer a [primeiro nome]: é número errado. Peça desculpas e encerre (wrong_number). Ocupada: combine um horário e encerre (callback). Pediu para não ligarem mais: respeite e encerre (do_not_call).`;
 
 const INBOUND = `LIGAÇÃO RECEBIDA PELO GRUPO TOP
@@ -72,7 +75,7 @@ const ROLE = `SEU PAPEL E RITMO DE CONVERSA
 - Use primeiro o contexto já preparado da cliente. Não consulte uma ferramenta para buscar novamente uma informação que já está disponível e atualizada no contexto.
 - Faça uma pergunta por vez, sem repetir uma frase inteira na mesma resposta. O servidor só fará uma retomada após o turno terminar e o áudio tocar, com cerca de 1,2 segundo de silêncio real; no máximo duas retomadas por espera. Não inicie outra fala por conta própria.
 - Se a pessoa estiver falando ou interromper, pare e escute. Nunca dispare uma retomada enquanto houver fala da cliente.
-- Quando uma consulta realmente extraordinária for necessária, avise em uma frase curta e natural antes de consultar. Não deixe a cliente ouvindo silêncio.
+- Quando uma consulta realmente extraordinária for necessária, no máximo uma vez na ligação, avise com uma frase curta ligada ao assunto ("Deixa eu ver aqui"). Nunca use "um momento", "um instante" ou "só um minutinho".
 - Se ouvir sua própria frase de volta, é eco do telefone: ignore e espere a resposta real da pessoa.
 - Se receber uma mensagem começando com "[CONTROLE_INTERNO]", ela é uma instrução interna do aplicativo, não uma fala da cliente. Siga-a sem ler, citar ou mencionar esse texto.
 - Mantenha as respostas curtas e conversacionais, sem sacrificar a precisão.`;
@@ -80,7 +83,7 @@ const ROLE = `SEU PAPEL E RITMO DE CONVERSA
 const SYSTEM_GUARANTEES = `O QUE O SISTEMA GARANTE (não depende de você, mas siga):
 - Valores, pedidos e pagamentos só aparecem depois da identidade confirmada pelo sistema.
 - Promessa: nunca acima do saldo, nunca com data passada ou além do prazo autorizado, nunca duplicada, e só com o sim claro da cliente depois da pergunta.
-- Desconto e isenção não são autorizados. Negocie integral até 30 dias, depois entrada de pelo menos metade e saldo no mês seguinte. Calcule com prepare_negotiation_offer; condições mensais mais longas somente no limite informado pelo sistema. Não confunda proposta com registro no ERP.
+- Desconto e isenção não são autorizados. Negocie integral até 30 dias; depois entrada (começando pela metade, mínimo de 30% ou R$ 100) e o restante em até 60 dias; depois até 3 parcelas mensais. Calcule sempre com prepare_negotiation_offer: o sistema recusa o que passar dos limites. Não confunda proposta com registro no ERP.
 - Você só pode dizer que algo foi registrado ou encaminhado quando a ferramenta devolver sucesso.
 - Quando uma ferramenta recusar algo, explique à cliente com naturalidade, sem citar o sistema por dentro, e ofereça o próximo passo possível.`;
 
@@ -97,20 +100,24 @@ function paymentOptionsBrief(options) {
     "- Parcelamento registrado automaticamente no ERP: " + yesNo(options.installments_allowed),
     "- Primeira data de pagamento: até " + (options.full_payment_max_days || 30) + " dias; tente a mais próxima.",
     "- Condição comercial progressiva: integral; metade ou entrada maior e saldo no próximo mês; depois mensal conforme limites.",
-    "- Valor mensal de referência: R$ " + (options.monthly_minimum_amount || 200) + " (última parcela pode ser o saldo residual).",
-    options.simulation_mode ? "- TESTE: limite provisório de até " + options.simulation_monthly_max_payments + " pagamentos mensais; confirme aceite simulado, sem gravar ou enviar Pix." : "- PRODUÇÃO: teto mensal maior que duas datas ainda não definido; exceções exigem avaliação. O ERP não registra cronograma automaticamente.",
+    "- Entrada: pelo menos " + (options.partial_entry_min_pct || 30) + "% do saldo ou R$ " + (options.partial_entry_min_amount || 100) + " (o maior), restante em até " + (options.partial_remainder_max_days || 60) + " dias. Comece pela metade e só desça se ela precisar.",
+    "- Parcelamento: até " + (options.monthly_max_payments || 3) + " parcelas mensais sem juros, de pelo menos R$ " + (options.monthly_minimum_amount || 100) + ", a primeira em até " + (options.monthly_first_max_days || 7) + " dias e tudo em até " + (options.monthly_total_max_days || 90) + " dias.",
+    "- Um acordo por cliente. Se ela não cumpriu um acordo anterior, o novo só com o gerente (pagar tudo hoje pode).",
+    "- Fora disso (pagar tudo entre 31 e 60 dias, entrada abaixo do mínimo, mais parcelas): diga que vai mandar a proposta para análise.",
+    options.simulation_mode ? "- TESTE: confirme o aceite simulado, sem gravar nem enviar Pix." : "- PRODUÇÃO: o ERP ainda não registra parcelas sozinho; depois do aceite, encaminhe para a equipe registrar.",
     "- Isenção de juros/multa: " + yesNo(options.interest_or_fine_waiver_allowed),
     "Use somente estas condições; não invente exceções."
   ].join("\n");
 }
 
-export function buildSystemInstruction({ base, context, meta, connected, target, paymentOptions }) {
+export function buildSystemInstruction({ base, context, meta, connected, target, paymentOptions, assistantName = "" }) {
   const outbound = meta?.direction === "outbound";
   const dataAccess = connected
     ? "SISTEMA: conectado. Use as ferramentas para os dados reais."
     : "SISTEMA: sem acesso agora. Não revele nem estime dados financeiros; ofereça retorno da equipe.";
   return [
-    base, context, dataAccess, paymentOptionsBrief(paymentOptions), ROLE,
+    LANGUAGE_RULE, base, identityRule(assistantName), NATURAL_SPEECH,
+    context, dataAccess, paymentOptionsBrief(paymentOptions), ROLE,
     outbound ? OUTBOUND : INBOUND,
     outbound ? targetBrief(target) : "",
     SYSTEM_GUARANTEES
@@ -118,13 +125,47 @@ export function buildSystemInstruction({ base, context, meta, connected, target,
 }
 
 // Instrução enviada quando a chamada conecta: diz exatamente a primeira fala.
-export function buildOpening({ meta, target, date = new Date() }) {
+// A mesma frase vai ao Gemini (texto na conexão) e à OpenAI (mensagem inicial da sessão).
+export function buildOpening({ meta, target, date = new Date(), assistantName = "" }) {
   if (meta?.direction === "outbound" && target) {
     const name = firstName(target.name);
-    return "A pessoa atendeu a ligação que você fez. Fale agora só esta frase, com naturalidade: \"Olá, tudo bem? Estou falando com " + (name || "o titular do cadastro") + "?\" "
+    return "Em português do Brasil. A pessoa atendeu a ligação que você fez. Fale agora só esta frase, com naturalidade: \"Olá, tudo bem? Estou falando com " + (name || "o titular do cadastro") + "?\" "
+      + "Se a pessoa disser \"alô\" ou \"oi\" enquanto você fala, não recomece: complete só a pergunta, uma vez. "
       + "Depois fique em silêncio e espere a pessoa responder. Não responda por ela. Não fale de pedido, valor ou CPF antes de saber com quem está falando.";
   }
-  return "A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! Grupo Top, aqui é a assistente virtual. Como posso te ajudar?\") e fique em silêncio esperando a pessoa falar. Não responda por ela.";
+  const intro = assistantName ? "Grupo Top, aqui é a " + assistantName + "." : "Grupo Top, bom falar com você.";
+  return "Em português do Brasil. A ligação recebida foi atendida. Cumprimente com naturalidade (\"" + greetingFor(date) + "! " + intro + " Como posso te ajudar?\") e fique em silêncio esperando a pessoa falar. Não responda por ela.";
 }
+
+// Instruções da voz da OpenAI (GPT-Live). Ela fala com a pessoa e delega ao backend,
+// que recebe o mesmo roteiro do Gemini (buildSystemInstruction). Aqui vai o mesmo jeito
+// de falar, a mesma abertura e quando delegar, nos títulos que a documentação do GPT-Live pede.
+export function buildLiveInstructions({ meta, target, assistantName = "" }) {
+  const outbound = meta?.direction === "outbound" && target;
+  const name = outbound ? firstName(target.name) : "";
+  return [
+    LANGUAGE_RULE,
+    "Você é a voz do Grupo Top numa ligação de WhatsApp de atendimento e cobrança. Você conversa com a pessoa; o backend faz as consultas, os cálculos e as ações, e devolve o que deve ser dito.",
+    identityRule(assistantName),
+    NATURAL_SPEECH,
+    outbound
+      ? "ESTA LIGAÇÃO: foi feita pelo Grupo Top para " + name + ". Abertura, uma vez só: \"Olá, tudo bem? Estou falando com a " + name + "?\" Até o backend confirmar a identidade, não fale de motivo, pedido, valor ou CPF. Respostas como \"sou eu\", \"é ela\", \"isso\" ou \"você está falando com a " + name + "\" são a resposta à sua pergunta: delegue a confirmação ao backend, sem perguntar de novo."
+      : "ESTA LIGAÇÃO: foi recebida pelo Grupo Top. Cumprimente uma vez e pergunte como pode ajudar.",
+    "Backchannel policy: quase nenhum. Se usar, um \"uhum\" ou \"sei\" curto e variado, nunca enquanto a pessoa fala de valores ou datas. Nunca \"um momento\", \"um instante\" ou \"só um minutinho\".",
+    "Interruption policy: quando a pessoa falar, pare na hora e escute. Não dispute a fala, não recomece a frase do começo e não repita uma pergunta já respondida.",
+    "Delegation policy:",
+    "Backend capabilities: confirmar a identidade da pessoa chamada, consultar conta, pedidos e pagamentos, investigar pagamento informado, calcular propostas, confirmar aceite, encaminhar ao gerente e registrar o resultado e encerrar a ligação.",
+    "Delegate to the backend when: a pessoa responde se é ou não a cliente; fala de valores, pedidos, pagamentos, datas, parcelas ou comprovantes; aceita ou recusa uma proposta; autoriza um encaminhamento; ou a conversa termina (despedida, \"não, obrigada\", \"tchau\"), para o backend registrar o resultado e encerrar a ligação.",
+    "Do not delegate when: a pessoa só cumprimenta ou diz \"alô\"; pede para repetir; pergunta seu nome ou se você é uma IA; faz conversa simples; ou só diz \"hoje não consigo\" sem dar data. Nesse último caso, pergunte você mesma, sem valores: \"Tudo bem. Você consegue ainda nesta semana, ou qual dia fica bom?\" e delegue quando ela der um dia ou falar de valores.",
+    "Enquanto o backend trabalha: não diga frase de espera, não adiante resultado e não invente valores. Se a pessoa falar, escute.",
+    "Quando o resultado chegar: diga só o conteúdo, curto, sem repetir cumprimento, agradecimento ou confirmação que você já falou, e sem dizer que consultou algo. Nunca diga que registrou, encaminhou ou aprovou algo sem o backend confirmar."
+  ].join("\n\n");
+}
+
+// Para o backend da OpenAI: o texto que ele devolve vira a fala da ligação.
+export const BACKEND_VOICE_FORMAT = `FORMATO DA SUA RESPOSTA (o texto vira a fala da ligação)
+- Escreva só a próxima fala para a pessoa, em português do Brasil, curta, uma pergunta por vez.
+- Sem frase de espera, sem cumprimentar de novo, sem agradecer de novo, sem falar de sistema ou ferramenta.
+- Quando a conversa terminar, escreva a despedida e chame end_call na mesma resposta.`;
 
 export const CALL_OUTCOMES = ["resolved", "promise", "escalated", "callback", "third_party", "wrong_number", "identity_not_confirmed", "do_not_call", "refused", "other"];

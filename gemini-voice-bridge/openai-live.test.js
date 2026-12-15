@@ -152,3 +152,17 @@ test("Live output audio and transcript deltas reach the existing call pipeline",
   session.close();
   socket.server({ type: "session.closed", usage: {} });
 });
+
+test("GPT-Live recebe as instruções da ligação (mesmo roteiro do Gemini) e o backend raciocina rápido", async () => {
+  const pending = connectOpenAILive({ apiKey: key, systemInstruction: "ROTEIRO COMPLETO", liveInstructions: "IDIOMA (regra número um) INSTRUÇÕES DA LIGAÇÃO", opening: "Em português do Brasil. Fale agora só esta frase.", Socket: FakeSocket });
+  await new Promise(resolve => setImmediate(resolve));
+  const socket = FakeSocket.last;
+  const session0 = socket.sent[0].session;
+  assert.equal(session0.instructions, "IDIOMA (regra número um) INSTRUÇÕES DA LIGAÇÃO");
+  assert.equal(session0.delegation.responses.instructions, "ROTEIRO COMPLETO");
+  assert.equal(session0.delegation.responses.reasoning.effort, "low");
+  socket.server({ type: "session.started", session: { id: "live-test" } });
+  const session = await pending;
+  session.close();
+  socket.server({ type: "session.closed", usage: {} });
+});

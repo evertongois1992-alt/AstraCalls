@@ -46,7 +46,8 @@ jobs:
           node --check test-scenarios.js
           node --check test-mode.js
           node --check conversation-control.js
+          node --check voice-style.js
       - name: Unit tests
         run: |
-          node --test --test-reporter=spec openai-live.test.js pcm-playout.test.js call-script.test.js rules.test.js capacity.test.js eligibility.test.js conversation-control.test.js
+          node --test --test-reporter=spec openai-live.test.js pcm-playout.test.js call-script.test.js voice-style.test.js conversa-15-12.test.js rules.test.js capacity.test.js eligibility.test.js conversation-control.test.js
           node --experimental-test-module-mocks --test --test-reporter=spec voice-tools.test.js

@@ -7,6 +7,8 @@ const OPEN = WebSocket.OPEN;
 const AUDIO_IDLE_MS = 650;
 const TURN_FALLBACK_MS = 2500;
 const makeId = () => crypto.randomUUID();
+const reasoning = String(process.env.OPENAI_BACKEND_REASONING || "low").toLowerCase();
+const BACKEND_REASONING = ["minimal", "low", "medium", "high"].includes(reasoning) ? reasoning : "low";
 
 export function normalizeSchema(schema) {
   if (Array.isArray(schema)) return schema.map(normalizeSchema);
@@ -30,7 +32,9 @@ function connectionError(status) {
   if (status === 429) return new Error("A OpenAI informou limite ou saldo insuficiente para esta API.");
   return new Error("Não foi possível conectar ao GPT-Live (HTTP " + status + ").");
 }
-function liveInstructions() {
+// Reserva para quando o servidor não manda as instruções da ligação (ex.: verificação da chave).
+// Na ligação, o servidor manda buildLiveInstructions (call-script.js), o mesmo jeito de falar do Gemini.
+function defaultLiveInstructions() {
   return [
     "Você é a assistente virtual de cobrança do Grupo Top. Fale sempre em português brasileiro, com voz acolhedora, natural e profissional.",
     "Use frases curtas, uma pergunta por vez e dê tempo para a pessoa responder.",
@@ -46,7 +50,7 @@ function liveInstructions() {
 }
 
 export function connectOpenAILive({
-  apiKey, systemInstruction = "", opening = "", declarations = [], callbacks = {},
+  apiKey, systemInstruction = "", liveInstructions = "", opening = "", declarations = [], callbacks = {},
   probe = false, Socket = WebSocket
 }) {
   return new Promise((resolve, reject) => {
@@ -64,6 +68,9 @@ export function connectOpenAILive({
     let ready = false, closing = false, settled = false, finalized = false;
     let closeTimer = null, startTimer = null, audioIdle = null, turnFallback = null;
     let validationError = null, lastOutputAt = 0;
+    // Medição real da espera: fim da fala da pessoa -> início do backend -> fim do backend -> primeiro áudio.
+    let lastInputAt = 0, awaitingAudioSince = 0;
+    const timing = (...args) => { if (!probe) console.log("[LATENCIA] OpenAI", ...args); };
     const toolGroups = new Map();
     const callGroups = new Map();
 
@@ -188,7 +195,7 @@ export function connectOpenAILive({
       try {
         const session = {
           model: OPENAI_MODEL,
-          instructions: probe ? "Verificação técnica de conexão. Não fale nem inicie uma conversa." : liveInstructions(),
+          instructions: probe ? "Verificação técnica de conexão. Não fale nem inicie uma conversa." : (liveInstructions || defaultLiveInstructions()),
           audio: { format: { type: "audio/pcm", rate: 16000 }, output: { voice: OPENAI_VOICE } },
           input: !probe && opening ? [{
             type: "message",
@@ -203,7 +210,9 @@ export function connectOpenAILive({
               tools: probe ? [] : responseTools(declarations),
               tool_choice: "auto",
               parallel_tool_calls: false,
-              reasoning: { effort: "high" },
+              // Raciocínio "high" fazia a voz esperar e preencher com "um momento". As contas e as
+              // regras de dinheiro são feitas no código; o backend só decide a próxima fala.
+              reasoning: { effort: BACKEND_REASONING },
               max_output_tokens: 1600
             }
           }
@@ -250,11 +259,16 @@ export function connectOpenAILive({
       if (closing || probe) return;
 
       if (event.type === "session.input_transcript.delta" && event.delta) {
+        lastInputAt = Date.now();
         emit({ serverContent: { inputTranscription: { text: event.delta } } });
       } else if (event.type === "session.output_transcript.delta" && event.delta) {
         emit({ serverContent: { outputTranscription: { text: event.delta } } });
       } else if (event.type === "session.output_audio.delta" && event.delta) {
         lastOutputAt = Date.now();
+        if (awaitingAudioSince) {
+          timing("primeiro áudio depois do backend:", lastOutputAt - awaitingAudioSince, "ms");
+          awaitingAudioSince = 0;
+        }
         clearTimeout(turnFallback);
         turnFallback = null;
         emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: event.delta, mimeType: "audio/pcm;rate=16000" } }] } } });
@@ -263,6 +277,10 @@ export function connectOpenAILive({
       } else if (event.type === "response.event") {
         const nested = event.event || {};
         const group = getGroup(event.delegation_id);
+        if (nested.type === "response.created") {
+          group.startedAt = Date.now();
+          if (lastInputAt) timing("backend começou", group.startedAt - lastInputAt, "ms depois da última fala da pessoa");
+        }
         if (nested.type === "response.output_item.done" && nested.item?.type === "function_call") {
           const item = nested.item;
           if (item.call_id && !group.calls.has(item.call_id)) {
@@ -272,6 +290,8 @@ export function connectOpenAILive({
           }
         } else if (nested.type === "response.completed") {
           group.complete = true;
+          if (group.startedAt) timing("backend levou", Date.now() - group.startedAt, "ms", group.items.length ? "(com ferramenta)" : "(resposta final)");
+          if (!group.items.length) awaitingAudioSince = Date.now();
           if (group.items.length) {
             emit({ toolCall: { functionCalls: group.items } });
             maybeContinue(group);

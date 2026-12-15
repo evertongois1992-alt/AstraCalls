@@ -8,9 +8,10 @@ import { connectOpenAILive, validateOpenAIKey } from "./openai-live.js";
 import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
 import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
-import { buildSystemInstruction, buildOpening, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
-import { appendUserTranscript, appendModelTranscript, checkModelSpeech, allowedPaymentOptions } from "./rules.js";
-import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling, inboundMediaReady } from "./conversation-control.js";
+import { buildSystemInstruction, buildOpening, buildLiveInstructions, BACKEND_VOICE_FORMAT, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
+import { assistantName, isFarewell, outcomeWithoutEndCall } from "./voice-style.js";
+import { appendUserTranscript, appendModelTranscript, checkModelSpeech, checkModelStyle, allowedPaymentOptions } from "./rules.js";
+import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling, inboundMediaReady, expectsCustomerReply } from "./conversation-control.js";
 import { createCapacity } from "./capacity.js";
 import { parseTestPhones, isTestPhone, maskPhone, listScenarios, planTestOutbound } from "./test-mode.js";
 
@@ -41,6 +42,10 @@ const SILENCE_NUDGE_FIRST_MS = Math.max(800, Math.min(2000, Number(process.env.S
 const SILENCE_NUDGE_SECOND_MS = Math.max(1500, Math.min(3500, Number(process.env.SILENCE_NUDGE_SECOND_MS || 2200)));
 const VOICE_ACTIVITY_RMS_THRESHOLD = Math.max(60, Math.min(1200, Number(process.env.VOICE_ACTIVITY_RMS_THRESHOLD || 150)));
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+// Nome que a assistente diz se perguntarem (vazio: "a assistente do Grupo Top").
+const ASSISTANT_NAME = assistantName();
+// Depois de uma despedida sem end_call, a ponte encerra sozinha se ninguém falar mais nada.
+const FAREWELL_HANGUP_MS = Math.max(3000, Math.min(10000, Number(process.env.FAREWELL_HANGUP_MS || 5000)));
 // Até MAX_CONCURRENT_CALLS ligações ao mesmo tempo (padrão 5). O AstraCalls aceita até
 // WACALLS_MAX_CALLS por sessão (padrão 8); a conta do Gemini também tem limite de sessões ao vivo.
 const capacity = createCapacity(process.env.MAX_CONCURRENT_CALLS || 5);
@@ -111,6 +116,34 @@ async function sendWhatsAppText(phone, text) {
     body: JSON.stringify({ to: digits(phone), text })
   });
 }
+// Lembretes de jeito de falar vão junto da próxima resposta de ferramenta: não geram fala extra.
+function withStyleReminders(callState, response) {
+  if (!callState.styleReminders?.length || !response || typeof response !== "object") return response;
+  return { ...response, lembrete_de_fala: callState.styleReminders.splice(0).join(" ") };
+}
+function closingReply(text) {
+  const t = String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z ]/g, " ").trim();
+  return isFarewell(t) || /^(?:(?:obrigad[ao]|brigad[ao]|igualmente|ok|ta bom|ta|valeu|amem|de nada|nao|nada|so isso|e isso|tchau|beijo|bjs|um abraco|abraco)\b\s*)+$/.test(t);
+}
+// A IA se despediu e não chamou end_call: encerra e registra o resultado mesmo assim.
+function armFarewellHangup(callId, callState) {
+  if (callState.outcome || callState.closed) return;
+  const said = callState.modelTurnText || "";
+  if (!isFarewell(said) || expectsCustomerReply(said)) return;
+  const armedAt = Date.now();
+  clearTimeout(callState.farewellTimer);
+  callState.farewellTimer = setTimeout(() => {
+    const st = active.get(callId);
+    if (!st || st.callState !== callState || st.hangupScheduled || callState.outcome || callState.closed) return;
+    const spokeAfter = Number(callState.lastUserUtteranceAt || 0) > armedAt;
+    if (spokeAfter && !closingReply(callState.lastUserUtterance)) return; // a conversa continuou
+    const inferred = outcomeWithoutEndCall(callState) || { outcome: "other" };
+    callState.outcome = { ...inferred, ended_by: "ponte_encerrou_apos_despedida", at: new Date().toISOString() };
+    console.log("Resultado da ligação:", JSON.stringify({ callId, direction: callState.meta.direction, ...callState.outcome }));
+    scheduleHangup(callId, inferred.outcome);
+  }, FAREWELL_HANGUP_MS);
+  callState.farewellTimer.unref?.();
+}
 function markUserActivity(callState, confirmedTurn = null) {
   const now = Date.now();
   callState.lastUserVoiceAt = now;
@@ -122,7 +155,7 @@ function sendInvestigationResult(gemini, callState, turn, item) {
   if (callState.closed || callState.cancelledToolIds.has(item.id)) return;
   const scheduling = investigationScheduling(turn, callState.turnGate.current, item.response.code);
   if (scheduling === "WHEN_IDLE") callState.turnGate.begin();
-  gemini.sendToolResponse({ functionResponses: [{ ...item, scheduling }] });
+  gemini.sendToolResponse({ functionResponses: [{ ...item, response: withStyleReminders(callState, item.response), scheduling }] });
 }
 function flushInvestigationResults(gemini, callState, turn) {
   if (!turn?.completed) return;
@@ -161,7 +194,7 @@ function scheduleHangup(callId, reason) {
 function finishGuardedCall(callId, callState, outcome, code) {
   const state = active.get(callId);
   if (state?.callState !== callState || state.hangupScheduled) return;
-  callState.outcome = { outcome, reason: code, at: new Date().toISOString() };
+  callState.outcome = { outcome, reason: code, ended_by: "regra_de_seguranca", at: new Date().toISOString() };
   console.log("Encerramento protegido:", callId, code);
   scheduleHangup(callId, outcome);
 }
@@ -175,7 +208,7 @@ async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
     const args = typeof fc.args === "string" ? JSON.parse(fc.args) : (fc.args || {});
     if (fc.name === "end_call") {
       const outcome = CALL_OUTCOMES.includes(args.outcome) ? args.outcome : "other";
-      callState.outcome = { outcome, callback_time: String(args.callback_time || "").slice(0, 80), note: String(args.note || "").slice(0, 300), at: new Date().toISOString() };
+      callState.outcome = { outcome, ended_by: "assistente", callback_time: String(args.callback_time || "").slice(0, 80), note: String(args.note || "").slice(0, 300), at: new Date().toISOString() };
       // Log sem CPF nem valores: só o resultado, para a equipe acompanhar o piloto.
       console.log("Resultado da ligação:", JSON.stringify({ callId, direction: callState.meta.direction, customer: callState.target ? displayName(callState.target.name) : (callState.verifiedCustomer ? displayName(callState.verifiedCustomer.name) : ""), ...callState.outcome }));
       gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: { ok: true, message: "Ligação será encerrada. Não fale mais nada." } }] });
@@ -211,7 +244,7 @@ async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
     // Campo da resposta da API, não parte do conteúdo que o modelo recebe.
     const scheduling = NON_BLOCKING_TOOLS.has(fc.name) ? { scheduling: silent ? "SILENT" : "WHEN_IDLE" } : {};
     try {
-      gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response, ...scheduling }] });
+      gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: withStyleReminders(callState, response), ...scheduling }] });
     } finally {
       if (terminalOutcome) finishGuardedCall(callId, callState, terminalOutcome, response.code);
     }
@@ -271,7 +304,11 @@ async function runCall(callId, meta = {}) {
   let gemini;
   const connected = meta.mcpConnected === true ? true : await mcpConnected();
   callState.mcpConnected = connected;
-  const systemInstruction = buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target, paymentOptions: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }) });
+  // Mesmo roteiro para os dois provedores. Na OpenAI ele vai ao backend (que decide o que dizer),
+  // com o formato de saída para voz; a voz do GPT-Live recebe o mesmo jeito de falar e a mesma abertura.
+  const sharedInstruction = buildSystemInstruction({ base: AGENT_PROMPT, context: COLLECTION_CONTEXT, meta: callState.meta, connected, target, assistantName: ASSISTANT_NAME, paymentOptions: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }) });
+  const systemInstruction = useOpenAI ? sharedInstruction + "\n\n" + BACKEND_VOICE_FORMAT : sharedInstruction;
+  const opening = buildOpening({ meta: callState.meta, target, assistantName: ASSISTANT_NAME });
   const config = {
       responseModalities: ["AUDIO"],
       ...GEMINI_THINKING_CONFIG,
@@ -299,6 +336,10 @@ async function runCall(callId, meta = {}) {
           if (callState.test && callState.lastSpeaker === "user" && callState.userTurnText) console.log("[TESTE] Pessoa" + (callState.userTurnEcho ? " (eco)" : "") + ":", callState.userTurnText);
           // Vigia do que a IA falou: desconto, parcelamento, ameaça ou "registrei" sem sucesso do sistema.
           const said = appendModelTranscript(callState, message.serverContent.outputTranscription.text);
+          for (const v of checkModelStyle(said, callState)) {
+            console.warn("Regra de fala acionada:", v.id, "chamada", callId);
+            (callState.styleReminders ||= []).push(v.reminder);
+          }
           callState.turnGate.observeText(message.serverContent.outputTranscription.text);
           for (const v of checkModelSpeech(said, callState)) {
             console.warn("Regra de fala acionada:", v.id, "chamada", callId);
@@ -331,13 +372,14 @@ async function runCall(callId, meta = {}) {
           if (!playout.finished) playout.finish();
           const done = callState.turnGate.complete();
           flushInvestigationResults(gemini, callState, done);
+          armFarewellHangup(callId, callState);
         }
       },
       onerror: (err) => { console.error(useOpenAI ? "OpenAI Live: falha de sessão" : "Gemini Live:", useOpenAI ? "" : (err.message || err)); if (useOpenAI) scheduleHangup(callId, "openai_error"); },
       onclose: (event) => { console.log(useOpenAI ? "OpenAI Live encerrado" : "Gemini Live encerrado:", event?.reason || event?.code); if (useOpenAI && active.has(callId)) scheduleHangup(callId, "openai_closed"); }
   };
   gemini = useOpenAI
-    ? await connectOpenAILive({ apiKey: openAIKey, systemInstruction, opening: buildOpening({ meta: callState.meta, target }), declarations: getVoiceFunctionDeclarations(), callbacks })
+    ? await connectOpenAILive({ apiKey: openAIKey, systemInstruction, liveInstructions: buildLiveInstructions({ meta: callState.meta, target, assistantName: ASSISTANT_NAME }), opening, declarations: getVoiceFunctionDeclarations(), callbacks })
     : await ai.live.connect({ model: GEMINI_MODEL, config, callbacks });
 
   const astraUrl = new URL("/api/sessions/" + encodeURIComponent(sid) + "/calls/" + encodeURIComponent(callId) + "/ws", ASTRACALLS_BASE_URL);
@@ -380,7 +422,7 @@ async function runCall(callId, meta = {}) {
       }
     }, FRAME_MS);
     callState.turnGate.begin();
-    if (!useOpenAI) gemini.sendRealtimeInput({ text: buildOpening({ meta: callState.meta, target }) });
+    if (!useOpenAI) gemini.sendRealtimeInput({ text: opening });
   });
   astra.on("message", (data, isBinary) => {
     if (isBinary) {
@@ -426,6 +468,8 @@ function closeCall(id) {
   cs.closed = true;
   cs.turnGate.close();
   clearTimeout(cs.identityDeadline);
+  clearTimeout(cs.farewellTimer);
+  if (cs.styleCounts && Object.keys(cs.styleCounts).length) console.log("Jeito de falar fora da regra na chamada", id, ":", JSON.stringify(cs.styleCounts));
   if (cs.test) {
     if (cs.lastSpeaker === "model" && cs.modelTurnText) console.log("[TESTE] IA:", cs.modelTurnText);
     if (cs.lastSpeaker === "user" && cs.userTurnText) console.log("[TESTE] Pessoa" + (cs.userTurnEcho ? " (eco)" : "") + ":", cs.userTurnText);
@@ -433,7 +477,12 @@ function closeCall(id) {
   if (cs.echoCount) console.log("Eco provável na chamada", id, ":", cs.echoCount, "vez(es)");
   try { s.astra.close(); } catch {}
   try { s.gemini.close(); } catch {}
-  if (!s.callState.outcome) console.log("Resultado da ligação:", JSON.stringify({ callId: id, direction: s.callState.meta.direction, outcome: cs.inboundPcmFrames === 0 ? "media_receive_unconfirmed" : "hung_up_without_close" }));
+  if (!s.callState.outcome) {
+    // Sem end_call: se houve despedida ou um resultado confirmado pelo sistema, registra esse resultado.
+    const inferred = cs.inboundPcmFrames === 0 ? null : outcomeWithoutEndCall(cs);
+    const outcome = inferred || { outcome: cs.inboundPcmFrames === 0 ? "media_receive_unconfirmed" : "hung_up_without_close" };
+    console.log("Resultado da ligação:", JSON.stringify({ callId: id, direction: s.callState.meta.direction, ...outcome }));
+  }
   console.log("Sessão de voz finalizada:", id);
 }
 async function answerIncoming(event) {

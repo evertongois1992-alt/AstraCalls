@@ -351,7 +351,7 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "confirm_called_person",
-      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, apenas se apresente como assistente virtual do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema confere a fala e, se confirmar, já devolve a conta. Não peça CPF nesta ligação.",
+      description: "Ligação feita pelo Grupo Top: use logo depois que a pessoa responder que é a cliente procurada (ex.: 'sou eu', 'é ela', 'sim'). Enquanto confere, se precisar falar, diga só que é do Grupo Top; diga o motivo da ligação só depois da resposta do sistema. O sistema confere a fala e, se confirmar, já devolve a conta. Não peça CPF nesta ligação.",
       behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {}, required: [] }
     },
@@ -401,14 +401,15 @@ export function getVoiceFunctionDeclarations() {
     },
     {
       name: "prepare_negotiation_offer",
-      description: "Calcula uma contraproposta concreta para um único pedido confirmado e cobrável, sem gravar nada. FULL: pagamento integral em até 30 dias. TWO_PAYMENTS: entrada de pelo menos metade e saldo no próximo mês. MONTHLY: só no teste, valores mensais a partir de R$ 200, prazo provisório de até seis pagamentos. Escolha progressivamente, sempre tentando maior valor e menor prazo viáveis. Informe first_due_date quando a cliente indicar o dia; sem data, use a prévia só para falar dos valores, depois pergunte a data. Retorna pagamentos com valores exatos, sem aprovação financeira. Não leia todas as opções, faça UMA contraproposta.",
+      description: "Calcula uma condição concreta para um único pedido confirmado e cobrável, sem gravar nada; o código valida os limites. FULL: tudo numa data em até 30 dias. TWO_PAYMENTS: entrada (sem first_amount começa pela metade; mínimo = o maior entre 30% do saldo e R$ 100, devolvido em min_entry) em até 30 dias e o restante em até 60 dias (second_due_date = data que a cliente quer para o restante; sem ela, um mês depois). MONTHLY: até 3 parcelas mensais sem juros, de pelo menos R$ 100, a primeira em até 7 dias e tudo em até 90 dias. Um acordo por cliente; acordo anterior não cumprido = só com o gerente. Busque o maior valor no menor prazo: FULL, depois TWO_PAYMENTS pela metade, só então entrada menor, depois MONTHLY. Não leia todas as opções: UMA contraproposta por vez.",
       behavior: "BLOCKING",
       parameters: { type: "OBJECT", properties: {
         order_ref: { type: "STRING", description: "Referência do pedido confirmado." },
         kind: { type: "STRING", enum: ["FULL", "TWO_PAYMENTS", "MONTHLY"] },
         first_due_date: { type: "STRING", description: "Primeira data escolhida pela cliente, YYYY-MM-DD; omita se ainda não sabe." },
-        first_amount: { type: "NUMBER", description: "Entrada maior, quando negociada. Omitir para usar a metade ou valor mensal calculado." },
-        monthly_amount: { type: "NUMBER", description: "Valor mensal da contraproposta, quando MONTHLY." }
+        second_due_date: { type: "STRING", description: "Só TWO_PAYMENTS: a data do restante (YYYY-MM-DD), até 60 dias. Se ela quer pagar tudo numa data além de 30 dias, mande essa data aqui: sem first_due_date, a entrada fica um mês antes." },
+        first_amount: { type: "NUMBER", description: "Entrada que a cliente disse que consegue. Omitir para começar pela metade (TWO_PAYMENTS) ou parcelas iguais (MONTHLY)." },
+        monthly_amount: { type: "NUMBER", description: "MONTHLY: valor mensal que a cliente disse que cabe; o sistema calcula quantas parcelas (até 3). Omitir para o menor número de parcelas." }
       }, required: ["order_ref", "kind"] }
     },
     {
@@ -591,7 +592,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         return { ok: true, verified: true, code: "IDENTITY_ALREADY_VERIFIED", message: "Identidade já confirmada. Não reinicie a apresentação nem consulte novamente." };
       }
       // Julga apenas fala da pessoa, nunca a confirmação alegada pelo modelo ou um eco.
-      if (callState.userTurnEcho || !identityAffirmative(callState.lastUserUtterance)) {
+      const calledFirstName = String(target.name || "").trim().split(/\s+/)[0] || "";
+      if (callState.userTurnEcho || !identityAffirmative(callState.lastUserUtterance, calledFirstName)) {
         const turn = callState.userTurn ?? callState.lastUserUtteranceAt ?? 0;
         const reply = norm(callState.lastUserUtterance);
         if (!callState.userTurnEcho && /^(?:nao\b|ela nao\b|ele nao\b|numero errado\b|engano\b)/.test(reply)) {
@@ -601,7 +603,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
         const pending = callState.identityClarification;
         if (!pending) {
           callState.identityClarification = { turn };
-          return { ok: false, verified: false, code: "IDENTITY_CLARIFY_ONCE", message: "Pergunte uma única vez: 'Só pra confirmar, é você mesma?' Aguarde uma resposta nova. Não consulte a conta." };
+          const ask = calledFirstName ? "Desculpa, é a " + calledFirstName.charAt(0).toUpperCase() + calledFirstName.slice(1).toLowerCase() + " mesmo?" : "Desculpa, é você mesma?";
+          return { ok: false, verified: false, code: "IDENTITY_CLARIFY_ONCE", message: "A resposta não deixou claro quem está falando. Pergunte uma única vez, com naturalidade: '" + ask + "' Aguarde uma resposta nova. Não consulte a conta." };
         }
         if (pending.turn === turn || callState.userTurnEcho) {
           return { ok: false, verified: false, code: "IDENTITY_WAIT_FOR_REPLY", message: "Aguarde a resposta da pessoa em silêncio. Não repita a pergunta nem consulte o sistema." };
@@ -759,18 +762,19 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       if (account.data_status?.orders !== "ok") return { ok: false, code: "ACCOUNT_DATA_UNAVAILABLE", message: "Não negocie sem saldo confirmado." };
       const order = account.orders.find(o => o.ref === String(args.order_ref || ""));
       const offer = buildNegotiationOffer({
-        order, today: todayLocal(), kind: args.kind, firstDueDate: args.first_due_date,
+        order, today: todayLocal(), kind: args.kind, firstDueDate: args.first_due_date, secondDueDate: args.second_due_date,
         firstAmount: args.first_amount, monthlyAmount: args.monthly_amount,
         options: allowedPaymentOptions(process.env, { test: Boolean(callState.test) }),
         promisesStatus: account.data_status?.promises, existingPromises: account.promises,
-        disputed: Boolean(callState.paymentClaimDetected || callState.paymentInvestigations?.[order?.ref])
+        disputed: Boolean(callState.paymentClaimDetected || callState.paymentInvestigations?.[order?.ref]),
+        acceptedOrderId: callState.negotiationAccepted ? (account.orders.find(o => o.ref === callState.negotiationAccepted.quote?.orderRef)?.id || null) : null
       });
       if (!offer.ok) return offer;
       callState.negotiationQuote = { ...offer, orderRef: order.ref, createdAt: Date.now(),
         evidenceTurn: callState.lastValidUserTurn ?? null };
       return { ...offer, order_code: order.code, message: offer.dates_confirmed
         ? "Apresente a condição concreta, com os valores e datas calculados. Pergunte se fica viável; não diga que registrou. Se houver aceite claro, use confirm_negotiation_offer."
-        : "Use apenas os valores como contraproposta. A primeira data ainda não foi escolhida; pergunte qual dia dentro dos próximos 30 dias fica viável e recalcule antes de confirmar." };
+        : "Use apenas os valores como contraproposta. A primeira data ainda não foi escolhida; pergunte o dia mais próximo que fica viável para a primeira parte e recalcule antes de confirmar." };
     }
     case "confirm_negotiation_offer": {
       const q = callState.negotiationQuote;

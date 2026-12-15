@@ -482,10 +482,12 @@ test("negociação simulada calcula e confirma sem gravar no BagTop", async () =
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Campo_Grande", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
   const half = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "TWO_PAYMENTS", first_due_date: date }, st);
   assert.equal(half.payments[0].amount, 600);
-  const bad = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 100, first_due_date: date }, st);
+  const bad = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 99, first_due_date: date }, st);
   assert.equal(bad.code, "AMOUNT_OUTSIDE_LIMIT");
-  const quote = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 200, first_due_date: date }, st);
-  assert.equal(quote.payments.length, 6);
+  // regra de 15/12: até 3 parcelas (R$ 200 por mês seriam 6)
+  assert.equal((await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 200, first_due_date: date }, st)).code, "TERM_OUTSIDE_LIMIT");
+  const quote = await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "MONTHLY", monthly_amount: 400, first_due_date: date }, st);
+  assert.equal(quote.payments.length, 3);
   assert.equal((await vt.executeVoiceFunction("confirm_negotiation_offer", {}, st)).code, "EXPLICIT_CONSENT_REQUIRED");
   say(st, "Combinado");
   st.lastUserUtteranceAt = Math.max(st.lastUserUtteranceAt, st.negotiationQuote.createdAt + 1);
@@ -495,4 +497,20 @@ test("negociação simulada calcula e confirma sem gravar no BagTop", async () =
   assert.equal(calls.length, before);
   st.paymentClaimDetected = true;
   assert.equal((await vt.executeVoiceFunction("prepare_negotiation_offer", { order_ref: "P1", kind: "FULL" }, st)).code, "NOT_COLLECTIBLE");
+});
+
+test("15/12 Rosana: 'Você está falando com a Rosana' confirma de primeira, sem 'é você mesma?'", async () => {
+  const st = outbound({ name: "ROSANA TESTE" });
+  say(st, "Sei. Você está falando com a Rosana , por quê");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.verified, true);
+  assert.equal(r.code, undefined);
+});
+
+test("resposta ambígua pede esclarecimento uma vez, pelo nome", async () => {
+  const st = outbound({ name: "ROSANA TESTE" });
+  say(st, "Quem quer falar?");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.code, "IDENTITY_CLARIFY_ONCE");
+  assert.match(r.message, /Desculpa, é a Rosana mesmo\?/);
 });

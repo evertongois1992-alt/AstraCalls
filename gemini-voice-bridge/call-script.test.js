@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { greetingFor, firstName, displayName, withinCallingHours, buildOpening, buildSystemInstruction, targetBrief } from "./call-script.js";
+import { buildLiveInstructions, BACKEND_VOICE_FORMAT, greetingFor, firstName, displayName, withinCallingHours, buildOpening, buildSystemInstruction, targetBrief } from "./call-script.js";
 
 // 15:00 UTC = 11:00 em Campo Grande (UTC-4)
 const sabado11h = new Date("2026-12-12T15:00:00Z");
@@ -34,7 +34,9 @@ test("abertura da saída: 'Olá, tudo bem? Estou falando com Maria?' e nada de C
 
 test("abertura da entrada: pergunta como ajudar", () => {
   const o = buildOpening({ meta: { direction: "inbound" }, date: sabado19h });
-  assert.match(o, /Grupo Top, aqui é a assistente virtual/);
+  assert.match(o, /Grupo Top/);
+  assert.doesNotMatch(o, /assistente virtual|intelig[eê]ncia artificial/);
+  assert.match(buildOpening({ meta: { direction: "inbound" }, date: sabado19h, assistantName: "Ana" }), /Grupo Top, aqui é a Ana\./);
 });
 
 test("o que a IA sabe antes da identidade: nome e motivo, sem valores", () => {
@@ -47,7 +49,8 @@ test("o que a IA sabe antes da identidade: nome e motivo, sem valores", () => {
 
 test("instrução de saída: confirma só pelo nome, sem CPF; quem não é a cliente não ouve o motivo", () => {
   const out = buildSystemInstruction({ base: "PERSONA", context: "REGRAS", meta: { direction: "outbound" }, connected: true, target });
-  assert.match(out, /^PERSONA/);
+  assert.match(out, /^IDIOMA \(regra número um\)/); // idioma antes de tudo, recomendação do Google
+  assert.match(out, /\n\nPERSONA\n\n/);
   assert.match(out, /LIGAÇÃO FEITA PELO GRUPO TOP/);
   assert.match(out, /é número errado/);
   assert.match(out, /chame de Maria/);
@@ -98,4 +101,45 @@ test("instrução de negociação: prioriza quitação integral em até 60 dias 
   assert.match(out, /Parcelamento registrado automaticamente no ERP: NÃO/);
   assert.match(out, /Primeira data de pagamento: até 30 dias/);
   assert.match(out, /Desconto: NÃO/);
+});
+
+test("os dois provedores recebem o mesmo jeito de falar: só português, sem frase de espera, sem se anunciar como IA", () => {
+  const backend = buildSystemInstruction({ base: "P", context: "R", meta: { direction: "outbound" }, connected: true, target });
+  const live = buildLiveInstructions({ meta: { direction: "outbound" }, target });
+  for (const text of [backend, live]) {
+    assert.match(text, /RESPOND UNMISTAKABLY IN BRAZILIAN PORTUGUESE/);
+    assert.match(text, /nunca "hablando"/);
+    assert.match(text, /Nunca use frase de espera: "um momento"/);
+    assert.match(text, /Cumprimente uma vez só/);
+    assert.match(text, /Nunca peça de novo o que a pessoa já respondeu/);
+    assert.match(text, /diga só que é do Grupo Top/);
+    assert.match(text, /Não se anuncie como assistente virtual/);
+    assert.match(text, /responda com sinceridade, numa frase, que é uma assistente virtual/);
+    assert.match(text, /Nunca diga nem dê a entender que é uma pessoa humana/);
+  }
+  assert.doesNotMatch(backend, /Apresente-se como assistente virtual/);
+});
+
+test("nome da assistente só quando perguntarem, configurável", () => {
+  assert.match(buildSystemInstruction({ base: "P", context: "R", meta: { direction: "outbound" }, connected: true, target, assistantName: "Ana" }), /"Sou a Ana, do Grupo Top"/);
+  assert.match(buildSystemInstruction({ base: "P", context: "R", meta: { direction: "outbound" }, connected: true, target }), /"Sou a assistente do Grupo Top"/);
+});
+
+test("abertura uma vez só, em português, sem recomeçar se a pessoa disser alô", () => {
+  const o = buildOpening({ meta: { direction: "outbound" }, target });
+  assert.match(o, /^Em português do Brasil\./);
+  assert.match(o, /não recomece: complete só a pergunta, uma vez/);
+  const live = buildLiveInstructions({ meta: { direction: "outbound" }, target });
+  assert.match(live, /Olá, tudo bem\? Estou falando com a Maria\?/);
+  assert.match(live, /"você está falando com a Maria" são a resposta à sua pergunta/);
+});
+
+test("voz da OpenAI: delega a despedida para o backend registrar o resultado e encerrar", () => {
+  const live = buildLiveInstructions({ meta: { direction: "outbound" }, target });
+  assert.match(live, /Backchannel policy:/);
+  assert.match(live, /Interruption policy:/);
+  assert.match(live, /Delegation policy:/);
+  assert.match(live, /a conversa termina \(despedida/);
+  assert.match(live, /Do not delegate when: .*pergunta seu nome ou se você é uma IA/);
+  assert.match(BACKEND_VOICE_FORMAT, /chame end_call na mesma resposta/);
 });

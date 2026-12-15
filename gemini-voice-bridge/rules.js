@@ -16,12 +16,22 @@ export function affirmative(text) {
 }
 
 // "Estou falando com a Maria?" -> resposta que confirma ser a pessoa.
-export function identityAffirmative(text) {
-  // "Alô? Sou eu" -> "sou eu"
-  const t = norm(text).replace(/^(?:(?:alo|oi|ola|opa|bom dia|boa tarde|boa noite|pronto|tudo bem)\b\s*)+/, "").trim();
+// name: primeiro nome da cliente chamada, para aceitar "você está falando com a Maria" e "é a Maria".
+export function identityAffirmative(text, name = "") {
+  // "Alô? Sou eu" -> "sou eu"; "Sei. Você está falando com a Rosana" -> "voce esta falando com a rosana"
+  const t = norm(text).replace(/^(?:(?:alo|oi|ola|opa|bom dia|boa tarde|boa noite|pronto|tudo bem|sei|hum|ah)\b\s*)+/, "").trim();
   if (!t || NEGATION.test(t) || /\b(nao e|nao sou|nao esta|nao ta|quem fala|quem e)\b/.test(t)) return false;
-  return /^(?:(?:ta\s+)+sim)(?:\s+mesmo)?$/.test(t) || /^(sim|sou|sou eu|e ela|e ele|e eu|ela mesma|ele mesmo|eu mesma|eu mesmo|isso|e sim|pois nao|falando|e a propria|e o proprio|aham|uhum|oi sou)(\b|$)/.test(t)
-    || /\b(sou eu|sou ela|sou ele|ela mesma|ele mesmo|eu mesma|eu mesmo|e ela mesma|e ele mesmo|pode falar)\b/.test(t);
+  const n = norm(name).split(" ")[0] || "";
+  if (n.length >= 2) {
+    const art = "(?:a |o )?";
+    const byName = new RegExp("(?:^|\\b)(?:(?:voce|vc|ce|tu) )?(?:esta|ta) falando com " + art + n + "\\b"
+      + "|^(?:e|aqui e|quem fala e|sou|eu sou) " + art + n + "\\b"
+      + "|^" + n + "(?: mesmo| mesma)?(?: falando)?$"
+      + "|^" + n + " falando\\b");
+    if (byName.test(t)) return true;
+  }
+  return /^(?:(?:ta\s+)+sim)(?:\s+mesmo)?$/.test(t) || /^(sim|sou|sou eu|e ela|e ele|e eu|ela mesma|ele mesmo|ela mesmo|eu mesma|eu mesmo|isso|e sim|pois nao|falando|e a propria|e o proprio|aham|uhum|oi sou)(\b|$)/.test(t)
+    || /\b(sou eu|sou ela|sou ele|ela mesma|ele mesmo|ela mesmo|eu mesma|eu mesmo|e ela mesma|e ele mesmo|pode falar)\b/.test(t);
 }
 
 // Quando a IA pode falar de valores, pedidos, pagamentos ou promessas.
@@ -55,8 +65,17 @@ export function allowedPaymentOptions(env = process.env, { test = false } = {}) 
     installments_allowed: false, // o BagTop ainda não registra cronograma de parcelas
     negotiation_proposals_allowed: true,
     full_payment_max_days: Math.min(30, maxDays),
-    monthly_minimum_amount: 200,
-    simulation_monthly_max_payments: test ? 6 : 0,
+    // Regras de negociação aprovadas pelo dono em 15/12/2026 (iguais no teste e na produção):
+    // entrada mínima = maior entre 30% do saldo e R$ 100, restante em até 60 dias;
+    // parcelamento: até 3 mensais sem juros, primeira em até 7 dias, tudo em até 90 dias,
+    // parcela mínima R$ 100; um acordo ativo por cliente; acordo quebrado = só com o gerente.
+    partial_entry_min_pct: 30,
+    partial_entry_min_amount: 100,
+    partial_remainder_max_days: 60,
+    monthly_max_payments: 3,
+    monthly_minimum_amount: 100,
+    monthly_first_max_days: 7,
+    monthly_total_max_days: 90,
     simulation_mode: Boolean(test),
     interest_or_fine_waiver_allowed: false
   };
@@ -84,63 +103,116 @@ const cents = value => {
 };
 
 // A ferramenta só calcula propostas. Nunca altera saldo ou cria parcelas no ERP.
-export function buildNegotiationOffer({ order, today, kind, firstDueDate, firstAmount, monthlyAmount, options, promisesStatus, existingPromises, disputed = false }) {
+// Um acordo ativo por cliente; quem não cumpriu um acordo só faz outro com o gerente.
+// Acordo ativo = promessa PENDENTE no prazo em outro pedido, ou condição já aceita nesta ligação
+// para outro pedido. Quebrado = promessa QUEBRADA neste pedido ou PENDENTE vencida em qualquer pedido.
+export function agreementBlock({ order, today, existingPromises = [], acceptedOrderId = null }) {
+  const day = p => String(p.due_date || "").slice(0, 10);
+  if (existingPromises.some(p => (p.order_id === order?.id && p.status === "QUEBRADA") || (p.status === "PENDENTE" && day(p) && day(p) < today))) {
+    return { code: "BROKEN_AGREEMENT", message: "A cliente tem um acordo anterior que não foi cumprido. Pergunte com calma o que aconteceu. Um novo acordo só com o gerente: diga que vai mandar a proposta dela para análise (prepare_human_escalation). Se ela puder pagar tudo hoje, isso pode." };
+  }
+  if (existingPromises.some(p => p.order_id !== order?.id && p.status === "PENDENTE" && day(p) >= today)
+      || (acceptedOrderId && acceptedOrderId !== order?.id)) {
+    return { code: "ACTIVE_AGREEMENT", message: "A cliente já tem um acordo em andamento. Só um acordo por vez: combine pagar tudo ou diga que vai mandar a proposta para análise." };
+  }
+  return null;
+}
+
+export function buildNegotiationOffer({ order, today, kind, firstDueDate, secondDueDate, firstAmount, monthlyAmount, options, promisesStatus, existingPromises, disputed = false, acceptedOrderId = null }) {
   const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extra });
   if (disputed || !order || order.eligibility !== "collectible" || order.investigation || order.responsibility || order.proof_pending || order.in_protest || order.awaiting_settlement || order.needs_human_review) {
     return fail("NOT_COLLECTIBLE", "Não negocie este saldo: confira ou investigue a situação antes de cobrar.");
   }
   if (promisesStatus !== "ok" || !Array.isArray(existingPromises)) return fail("PROMISES_UNKNOWN", "Confirme as promessas antes de negociar.");
   if (existingPromises.some(p => p.order_id === order.id && p.status === "PENDENTE" && String(p.due_date || "").slice(0, 10) >= today)) return fail("PENDING_EXISTS", "Já existe compromisso no prazo; não faça outro.");
+  const agreement = agreementBlock({ order, today, existingPromises, acceptedOrderId });
+  // Pagar tudo hoje nunca é bloqueado: não é acordo, é pagamento.
+  const payingAllToday = kind === "FULL" && (!firstDueDate || String(firstDueDate) === today);
+  if (agreement && !payingAllToday) return fail(agreement.code, agreement.message);
   const total = cents(order.balance);
   if (!total || !validYmd(today)) return fail("BAD_BALANCE", "Saldo ou data indisponível.");
+  // "Quero pagar tudo em 3 de fevereiro": em duas partes, a última fica na data dela e a
+  // primeira um mês antes. O limite da primeira data continua o mesmo (validado abaixo).
+  if (kind === "TWO_PAYMENTS" && !firstDueDate && secondDueDate) {
+    if (!validYmd(String(secondDueDate)) || !validYmd(today)) return fail("BAD_DATE", "Confirme uma data válida.");
+    if (daysBetween(today, String(secondDueDate)) <= options.full_payment_max_days) return fail("USE_FULL", "Essa data cabe no prazo de pagamento integral: proponha quitar tudo até essa data (FULL).");
+    const derived = monthDate(String(secondDueDate), -1);
+    firstDueDate = derived < today ? today : derived;
+  }
   const suppliedDate = firstDueDate !== undefined && firstDueDate !== null && firstDueDate !== "";
   const due = suppliedDate ? String(firstDueDate) : today;
   if (!validYmd(due)) return fail("BAD_DATE", "Confirme uma data válida.");
   const days = daysBetween(today, due);
-  if (days < 0 || days > options.full_payment_max_days) return fail("FIRST_DATE_OUTSIDE_LIMIT", "Busque a primeira data viável dentro dos próximos " + options.full_payment_max_days + " dias.");
-  const amounts = [];
+  if (days < 0 || days > options.full_payment_max_days) return fail("FIRST_DATE_OUTSIDE_LIMIT", kind === "FULL"
+    ? "Pagar tudo depois de " + options.full_payment_max_days + " dias não dá para fechar na ligação. Tente uma data mais próxima ou uma entrada agora (TWO_PAYMENTS); se ela insistir nessa data, diga que vai mandar a proposta para análise."
+    : "A primeira parte precisa ficar em até " + options.full_payment_max_days + " dias.");
+  const amounts = [], dates = [], extra = {};
   if (kind === "FULL") {
     amounts.push(total);
   } else if (kind === "TWO_PAYMENTS") {
     if (!options.partial_payment_allowed || total < 2) return fail("PARTIAL_NOT_ALLOWED", "Pagamento dividido não disponível.");
-    const entry = firstAmount == null ? Math.ceil(total / 2) : cents(firstAmount);
-    if (!entry || entry < Math.ceil(total / 2) || entry >= total) return fail("ENTRY_OUTSIDE_LIMIT", "Proponha pelo menos metade agora ou na data mais próxima e o restante no próximo mês.");
+    const minEntry = Math.max(Math.ceil(total * options.partial_entry_min_pct / 100), options.partial_entry_min_amount * 100);
+    if (minEntry >= total) return fail("USE_FULL", "O saldo é pequeno: peça o valor todo numa data só (FULL).");
+    // Inteligente: sem valor da cliente, começa pela metade; só desce até o mínimo se ela pedir.
+    const entry = firstAmount == null ? Math.max(Math.ceil(total / 2), minEntry) : cents(firstAmount);
+    if (!entry || entry >= total) return fail("ENTRY_OUTSIDE_LIMIT", "A entrada precisa ser menor que o saldo; para o valor todo use FULL.");
+    if (entry < minEntry) return fail("ENTRY_BELOW_MINIMUM", "Essa entrada fica abaixo do mínimo de " + money(minEntry) + ". Tente chegar perto disso; se ela não conseguir, diga que vai mandar a proposta dela para análise (prepare_human_escalation).", { min_entry: minEntry / 100 });
+    const second = secondDueDate ? String(secondDueDate) : monthDate(due, 1);
+    if (!validYmd(second) || second <= due) return fail("BAD_DATE", "O restante precisa ficar depois da entrada.");
+    if (daysBetween(today, second) > options.partial_remainder_max_days) {
+      return fail("SECOND_DATE_OUTSIDE_LIMIT", "O restante pode ficar até " + options.partial_remainder_max_days + " dias (" + addDays(today, options.partial_remainder_max_days) + "). Tente uma data até lá; se ela precisar de mais, diga que vai mandar a proposta para análise.", { remainder_last_date: addDays(today, options.partial_remainder_max_days) });
+    }
     amounts.push(entry, total - entry);
+    dates.push(due, second);
+    extra.min_entry = minEntry / 100;
   } else if (kind === "MONTHLY") {
-    if (!options.partial_payment_allowed || total <= 2 * options.monthly_minimum_amount * 100) {
-      return fail("USE_TWO_PAYMENTS", "Para este saldo, priorize quitação integral ou duas partes; não alongue sem necessidade.");
-    }
-    // Não invente um prazo autorizado para clientes reais. Seis é só
-    // para testar o comportamento do agente enquanto o dono decide o teto.
-    const max = Number(options.simulation_monthly_max_payments || 0);
-    if (!options.simulation_mode || max < 3) return fail("MONTHLY_REQUIRES_REVIEW", "O teto de meses ainda não foi definido para clientes reais. Negocie uma contraproposta concreta e encaminhe como exceção, sem aprovação.");
     const floor = options.monthly_minimum_amount * 100;
-    const minimum = Math.max(floor, Math.ceil(total / max));
-    const installment = monthlyAmount == null ? Math.max(minimum, Math.ceil(total / 3)) : cents(monthlyAmount);
-    const entry = firstAmount == null ? installment : cents(firstAmount);
-    if (!installment || installment < floor || !entry || entry < floor || entry >= total) {
-      return fail("AMOUNT_OUTSIDE_LIMIT", "Tente uma entrada maior e pagamento mensal de pelo menos R$ 200, exceto o saldo final.", { suggested_monthly_amount: minimum / 100 });
+    const maxN = options.monthly_max_payments;
+    if (!options.partial_payment_allowed || total < 2 * floor) return fail("USE_TWO_PAYMENTS", "Para este saldo, use pagamento integral ou duas partes.");
+    if (daysBetween(today, due) > options.monthly_first_max_days) {
+      return fail("FIRST_DATE_OUTSIDE_LIMIT", "No parcelamento, a primeira parcela fica em até " + options.monthly_first_max_days + " dias (" + addDays(today, options.monthly_first_max_days) + ").");
     }
-    amounts.push(entry);
-    let left = total - entry;
-    while (left > 0 && amounts.length <= max) {
-      const next = Math.min(left, installment);
-      amounts.push(next);
-      left -= next;
+    const entry = firstAmount == null ? null : cents(firstAmount);
+    if (firstAmount != null && (!entry || entry < floor || entry >= total)) return fail("AMOUNT_OUTSIDE_LIMIT", "Cada parcela precisa ter pelo menos " + money(floor) + ".");
+    const rest = entry ? total - entry : total;
+    // Quantas parcelas: pelo valor mensal que a cliente disse, ou o menor número que cabe (maior parcela).
+    let n;
+    if (monthlyAmount != null) {
+      const m = cents(monthlyAmount);
+      if (!m || m < floor) return fail("AMOUNT_OUTSIDE_LIMIT", "Cada parcela precisa ter pelo menos " + money(floor) + ".");
+      n = (entry ? 1 : 0) + Math.ceil(rest / m);
+    } else {
+      n = Math.min(maxN, Math.max(2, Math.floor(total / floor)));
     }
-    if (left > 0 || amounts.length > max) return fail("TERM_OUTSIDE_LIMIT", "A proposta excede o teto provisório do teste. Tente entrada maior ou parcelas maiores; se não couber, ofereça avaliação do gerente.", { suggested_monthly_amount: minimum / 100 });
-    if (amounts.length < 3) return fail("USE_TWO_PAYMENTS", "A quitação cabe em duas datas; priorize essa condição.");
+    if (n > maxN) return fail("TERM_OUTSIDE_LIMIT", "O parcelamento vai até " + maxN + " parcelas de pelo menos " + money(floor) + ". Se não couber, diga que vai mandar a proposta para análise.", { max_payments: maxN, min_installment: floor / 100 });
+    if (n < 2) return fail("USE_FULL", "Cabe num pagamento só.");
+    const k = entry ? n - 1 : n;
+    const base = Math.floor(rest / k), extraCents = rest - base * k;
+    if (base < floor) return fail("AMOUNT_OUTSIDE_LIMIT", "Cada parcela precisa ter pelo menos " + money(floor) + ". Use menos parcelas.", { max_payments: Math.max(2, Math.floor(total / floor)) });
+    if (entry) amounts.push(entry);
+    for (let i = 0; i < k; i++) amounts.push(base + (i < extraCents ? 1 : 0));
+    for (let i = 0; i < amounts.length; i++) dates.push(monthDate(due, i));
+    if (daysBetween(today, dates[dates.length - 1]) > options.monthly_total_max_days) {
+      return fail("TERM_OUTSIDE_LIMIT", "Tudo precisa ficar quitado em até " + options.monthly_total_max_days + " dias. Use uma primeira data mais próxima ou menos parcelas.");
+    }
   } else {
     return fail("BAD_KIND", "Escolha FULL, TWO_PAYMENTS ou MONTHLY.");
   }
   return {
     ok: true, kind, total: total / 100, dates_confirmed: suppliedDate,
-    payments: amounts.map((n, i) => ({ amount: n / 100, due_date: monthDate(due, i) })),
+    payments: amounts.map((n, i) => ({ amount: n / 100, due_date: dates[i] || monthDate(due, i) })),
+    ...extra,
     simulation: Boolean(options.simulation_mode),
     execution_available: false
   };
 }
 
+function addDays(ymd, n) {
+  const d = new Date(ymd + "T12:00:00Z");
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+const money = c => "R$ " + (c / 100).toFixed(2).replace(".", ",");
 function daysBetween(fromYmd, toYmd) {
   const a = Date.parse(fromYmd + "T12:00:00Z");
   const b = Date.parse(toYmd + "T12:00:00Z");
@@ -186,9 +258,13 @@ export function validatePromise({ order, amount, dueDate, today, existingPromise
   }
   const days = daysBetween(today, dueDate);
   if (days < 0) return { ok: false, code: "PAST_DATE", message: "A data já passou. Confirme outra data com a cliente." };
-  if (days > options.max_days_ahead) {
-    return { ok: false, code: "TOO_FAR", message: "A empresa aceita promessa para até " + options.max_days_ahead + " dias. Não ofereça prazo maior; se a cliente não conseguir, ofereça passar ao gerente." };
+  // Regra de 15/12: uma data só (tudo ou a entrada) fica em até 30 dias; além disso vai para análise.
+  const maxDays = Math.min(options.max_days_ahead, options.full_payment_max_days || options.max_days_ahead);
+  if (days > maxDays) {
+    return { ok: false, code: "TOO_FAR", message: "Uma data só pode ficar em até " + maxDays + " dias. Se a cliente precisar de mais, diga que vai mandar a proposta para análise." };
   }
+  const agreement = agreementBlock({ order, today, existingPromises });
+  if (agreement && days > 0) return { ok: false, code: agreement.code, message: agreement.message };
   const sameOrder = existingPromises.filter(p => p.order_id === order.id && p.status !== "CANCELADA");
   if (sameOrder.some(p => p.status === "PENDENTE")) return { ok: false, code: "PENDING_EXISTS", message: "Já existe promessa pendente para este pedido. Confira com a cliente; não crie outra." };
   if (sameOrder.length >= 2) return { ok: false, code: "PROMISE_LIMIT", message: "Este pedido já tem duas promessas. Ofereça passar ao gerente." };
@@ -206,6 +282,34 @@ const CLAIMS = [
   { id: "promise_claim", re: /\b(registrei|ficou registrad|esta registrad|promessa (foi )?registrad|ja gerei o pix|pix (foi )?gerado|ja mandei o pix)\b/, flag: "promiseExecuted", fix: "a promessa NÃO foi registrada pelo sistema; não diga que foi" },
   { id: "escalation_claim", re: /\b(ja encaminhei|foi encaminhad[oa]|encaminhei para o gerente|ja passei para o gerente|o gerente ja recebeu|caso ja esta com o gerente|o gerente vai entrar em contato)\b/, flag: "escalationSent", fix: "o encaminhamento ainda NÃO foi confirmado pelo sistema; não diga que foi enviado antes do sucesso da ferramenta" }
 ];
+// Jeito de falar (não é regra de dinheiro): idioma e frase de espera. Não vira fala de correção;
+// o servidor só registra no log e manda o lembrete junto da próxima resposta de ferramenta.
+const STYLE_RULES = [
+  { id: "idioma", re: /\b(hablando|hablar|usted|ustedes|gracias|estoy|senora|buenos|buenas|llamo|llamando|quiere|necesita|puede)\b/, fix: "Fale só em português do Brasil, sem nenhuma palavra em espanhol." },
+  { id: "frase_de_espera", re: /\b(um momento|um instante|um minutinho|so um minuto|um minuto por favor|aguarde|aguarda um pouco)\b/, fix: "Não use frase de espera como 'um momento', 'um instante' ou 'só um minutinho'; responda direto." }
+];
+export function checkModelStyle(text, callState) {
+  const t = norm(text);
+  const out = [];
+  if (!t) return out;
+  callState.styleFlags = callState.styleFlags || {};
+  callState.styleCounts = callState.styleCounts || {};
+  callState.styleTurns = callState.styleTurns || {};
+  for (const r of STYLE_RULES) {
+    if (!r.re.test(t)) continue;
+    const turn = callState.modelTurnCount || 0;
+    if (callState.styleTurns[r.id] !== turn) {
+      callState.styleTurns[r.id] = turn;
+      callState.styleCounts[r.id] = (callState.styleCounts[r.id] || 0) + 1;
+    }
+    if (!callState.styleFlags[r.id]) {
+      callState.styleFlags[r.id] = true;
+      out.push({ id: r.id, reminder: r.fix });
+    }
+  }
+  return out;
+}
+
 export function checkModelSpeech(text, callState) {
   const t = norm(text);
   const out = [];
@@ -222,7 +326,10 @@ export function checkModelSpeech(text, callState) {
     const legalExplanation = r.id === "threat"
       && /\b(?:quando cabivel|se cabivel|quando preenchidos os requisitos|depende de analise|depende de decisao judicial|nao cancela|nao posso afirmar)\b/.test(t)
       && !/\b(?:vai perder|perdera|vamos tomar|vou tomar|vai bloquear|vamos bloquear|vai trancar|vai ser protestad[oa]|sera protestad[oa]|se nao pagar|senao)\b/.test(t);
-    if (r.re.test(t) && !refusalOnly && !validatedOffer && !legalExplanation && !callState.speechFlags[r.id]) {
+    // "três parcelas sem juros" de uma proposta calculada não é desconto.
+    const installmentNoInterest = r.id === "discount" && !!callState.negotiationQuote && /\bsem juros\b/.test(t)
+      && !/\b(desconto|abatimento|abater|perdoar|isencao|isentar|tirar os juros)\b/.test(t);
+    if (r.re.test(t) && !refusalOnly && !validatedOffer && !legalExplanation && !installmentNoInterest && !callState.speechFlags[r.id]) {
       callState.speechFlags[r.id] = true;
       out.push({ id: r.id, correction: "Aviso do sistema: " + r.fix + ". Se você ofereceu ou deu a entender isso, corrija agora com naturalidade, em uma frase. Se só disse que não existe, apenas continue." });
     }
@@ -279,7 +386,10 @@ export function appendUserTranscript(callState, piece, now = Date.now()) {
   }
 }
 export function appendModelTranscript(callState, piece, now = Date.now()) {
-  if (callState.lastSpeaker !== "model") callState.modelTurnText = "";
+  if (callState.lastSpeaker !== "model") {
+    callState.modelTurnText = "";
+    callState.modelTurnCount = (callState.modelTurnCount || 0) + 1;
+  }
   callState.modelTurnText = ((callState.modelTurnText || "") + piece).replace(/\s+/g, " ").trimStart();
   callState.lastSpeaker = "model";
   callState.modelSpoken = (callState.modelSpoken || []).filter(x => now - x.at <= ECHO_WINDOW_MS);
