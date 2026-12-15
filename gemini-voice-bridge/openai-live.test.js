@@ -77,7 +77,7 @@ class FakeSocket extends EventEmitter {
 }
 
 test("GPT-Live starts with the official session protocol, backend delegation and Bossa voice", async () => {
-  const pending = connectOpenAILive({ apiKey: key, opening: "Olá, tudo bem?", Socket: FakeSocket });
+  const pending = connectOpenAILive({ apiKey: key, opening: 'A pessoa atendeu a ligação que você fez. Fale agora só esta frase, com naturalidade: "Olá, tudo bem?" Depois fique em silêncio e espere a pessoa responder.', Socket: FakeSocket });
   await new Promise(resolve => setImmediate(resolve));
   const socket = FakeSocket.last;
   assert.equal(socket.url, "wss://api.openai.com/v1/live/sessions");
