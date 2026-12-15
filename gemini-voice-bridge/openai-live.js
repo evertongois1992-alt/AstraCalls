@@ -1,22 +1,12 @@
+import crypto from "node:crypto";
 import WebSocket from "ws";
 import { OPENAI_MODEL, OPENAI_BACKEND_MODEL, OPENAI_VOICE } from "./openai-config.js";
 
 const ENDPOINT = "wss://api.openai.com/v1/live/sessions";
-const WS_OPEN = 1;
+const OPEN = WebSocket.OPEN;
+const AUDIO_IDLE_MS = 500;
+const makeId = () => crypto.randomUUID();
 
-// Preserve the current 16 kHz Astra media path; OpenAI uses mono PCM16LE at 24 kHz.
-export function upsample16to24(input) {
-  const samples = Math.floor(input.length / 2);
-  if (samples % 2) throw new Error("PCM16 frame must contain an even number of samples");
-  const output = Buffer.alloc(samples * 3);
-  for (let i = 0, j = 0; i < samples; i += 2, j += 6) {
-    const a = input.readInt16LE(i * 2), b = input.readInt16LE(i * 2 + 2);
-    output.writeInt16LE(a, j);
-    output.writeInt16LE(Math.round((a + b) / 2), j + 2);
-    output.writeInt16LE(b, j + 4);
-  }
-  return output;
-}
 export function normalizeSchema(schema) {
   if (Array.isArray(schema)) return schema.map(normalizeSchema);
   if (!schema || typeof schema !== "object") return schema;
@@ -24,52 +14,115 @@ export function normalizeSchema(schema) {
     key, key === "type" && typeof value === "string" ? value.toLowerCase() : normalizeSchema(value)
   ]));
 }
-export function responseTools(declarations) {
+export function responseTools(declarations = []) {
   return declarations.map(d => ({
-    type: "function", name: d.name, description: d.description,
-    parameters: normalizeSchema(d.parameters), strict: false
+    type: "function",
+    name: d.name,
+    description: d.description,
+    parameters: normalizeSchema(d.parameters),
+    strict: false
   }));
 }
+function connectionError(status) {
+  if (status === 401) return new Error("A OpenAI recusou a chave. Confira se ela está correta.");
+  if (status === 403) return new Error("O projeto não tem permissão para usar o GPT-Live.");
+  if (status === 429) return new Error("A OpenAI informou limite ou saldo insuficiente para esta API.");
+  return new Error("Não foi possível conectar ao GPT-Live (HTTP " + status + ").");
+}
+function liveInstructions() {
+  return [
+    "Você é a assistente virtual de cobrança do Grupo Top. Fale sempre em português brasileiro, com voz acolhedora, natural e profissional.",
+    "É uma ligação telefônica: use frases curtas, uma pergunta por vez e dê tempo para a pessoa responder.",
+    "Política de interrupção: quando a pessoa falar, pare de falar e escute. Não dispute a fala nem repita uma pergunta que já foi respondida.",
+    "Política de escuta: use confirmações breves e moderadas, sem interromper o raciocínio da pessoa.",
+    "Política de delegação: o backend é responsável por localizar clientes, confirmar identidade, consultar saldos, investigar pagamentos, calcular negociações, preparar e confirmar promessas, encaminhar exceções e encerrar ligações.",
+    "Delegue ao backend antes de responder sobre cadastro, dívida, valores, pagamentos, datas, parcelas ou qualquer ação no sistema. Aguarde o resultado verificado.",
+    "Nunca invente dados, prometa descontos, confirme acordos ou diga que registrou algo sem confirmação do backend. Se houver dúvida, pergunte com naturalidade."
+  ].join("\n");
+}
 
-export function connectOpenAILive({ apiKey, systemInstruction, opening, declarations = [], callbacks = {}, probe = false, Socket = WebSocket }) {
+export function connectOpenAILive({
+  apiKey, systemInstruction = "", opening = "", declarations = [], callbacks = {},
+  probe = false, Socket = WebSocket
+}) {
   return new Promise((resolve, reject) => {
-    const ws = new Socket(ENDPOINT, { headers: { Authorization: "Bearer " + apiKey }, handshakeTimeout: 12000, maxPayload: 1024 * 1024 });
-    let ready = false, closing = false, settled = false, audioIdle = null, closeTimer = null;
-    let audioTail = Buffer.alloc(0);
-    const toolGroups = new Map(), callGroups = new Map();
+    let ws;
+    try {
+      ws = new Socket(ENDPOINT, {
+        headers: { Authorization: "Bearer " + apiKey },
+        handshakeTimeout: 12000,
+        maxPayload: 1024 * 1024
+      });
+    } catch {
+      reject(new Error("Não foi possível iniciar a conexão com a OpenAI."));
+      return;
+    }
+    let ready = false, closing = false, settled = false, finalized = false;
+    let closeTimer = null, startTimer = null, audioIdle = null;
+    let validationError = null, lastOutputAt = 0;
+    const toolGroups = new Map();
+    const callGroups = new Map();
+
     const send = event => {
-      if (ws.readyState !== WS_OPEN) throw new Error("Sessão de voz OpenAI não está conectada.");
+      if (closing || ws.readyState !== OPEN) throw new Error("Sessão GPT-Live indisponível.");
       ws.send(JSON.stringify(event));
     };
-    const emit = content => callbacks.onmessage?.(content);
-    const fail = () => {
-      if (!settled) { settled = true; clearTimeout(startTimer); reject(new Error("A OpenAI não iniciou a sessão. Confira a chave, créditos e acesso ao GPT-Live.")); }
-      if (!closing) { closing = true; ws.terminate(); }
+    const emit = message => callbacks.onmessage?.(message);
+    const fail = error => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(startTimer);
+        reject(error);
+      } else if (probe) {
+        validationError = error;
+      } else {
+        callbacks.onerror?.(error);
+      }
+      if (!closing) {
+        closing = true;
+        try { ws.terminate(); } catch {}
+      }
     };
-    const startTimer = setTimeout(fail, 15000);
-    function maybeContinue(group) {
-      if (closing || !group.complete || group.continued || !group.calls.size || group.outputs.size !== group.calls.size) return;
-      group.continued = true;
-      // The continuation is session-scoped, according to the Live API.
-      send({ type: "response.create" });
-      for (const id of group.calls) callGroups.delete(id);
-      toolGroups.delete(group.id);
-    }
-    function finishAudio() {
+    const finishAudio = () => {
       clearTimeout(audioIdle);
       audioIdle = null;
       emit({ serverContent: { generationComplete: true, turnComplete: true } });
-    }
+    };
+    const getGroup = delegationId => {
+      const id = delegationId || "default";
+      let group = toolGroups.get(id);
+      if (!group) {
+        group = { id, calls: new Set(), outputs: new Set(), items: [], complete: false, continued: false };
+        toolGroups.set(id, group);
+      }
+      return group;
+    };
+    const maybeContinue = group => {
+      if (closing || !group.complete || group.continued || !group.calls.size || group.outputs.size !== group.calls.size) return;
+      group.continued = true;
+      send({ type: "response.create", event_id: makeId() });
+      for (const id of group.calls) callGroups.delete(id);
+      toolGroups.delete(group.id);
+    };
+
     const adapter = {
       sendRealtimeInput({ audio, text }) {
         if (closing) return;
         if (audio?.data) {
-          const bytes = Buffer.concat([audioTail, Buffer.from(audio.data, "base64")]);
-          const size = bytes.length - bytes.length % 4;
-          audioTail = Buffer.from(bytes.subarray(size));
-          if (size) send({ type: "session.input_audio.append", audio: upsample16to24(bytes.subarray(0, size)).toString("base64") });
+          const bytes = Buffer.from(audio.data, "base64");
+          const evenLength = bytes.length - (bytes.length % 2);
+          if (evenLength) send({
+            type: "session.input_audio.append",
+            event_id: makeId(),
+            audio: bytes.subarray(0, evenLength).toString("base64")
+          });
         } else if (text) {
-          send({ type: "session.instructions.append", delegation_id: null, content: String(text).slice(0, 1200) });
+          send({
+            type: "session.instructions.append",
+            event_id: makeId(),
+            delegation_id: null,
+            content: String(text).slice(0, 1800)
+          });
         }
       },
       sendToolResponse({ functionResponses }) {
@@ -77,105 +130,177 @@ export function connectOpenAILive({ apiKey, systemInstruction, opening, declarat
         for (const f of functionResponses || []) {
           const group = callGroups.get(f.id);
           if (!group || group.outputs.has(f.id)) continue;
-          send({ type: "response.item.create", item: { type: "function_call_output", call_id: f.id, output: JSON.stringify(f.response) } });
+          send({
+            type: "response.item.create",
+            event_id: makeId(),
+            item: {
+              type: "function_call_output",
+              call_id: f.id,
+              output: JSON.stringify(f.response ?? {})
+            }
+          });
           group.outputs.add(f.id);
           maybeContinue(group);
         }
       },
+      async waitForValidation() {
+        await new Promise(r => setTimeout(r, 1400));
+        if (validationError) throw validationError;
+      },
       close() {
         if (closing) return;
-        closing = true;
-        clearTimeout(audioIdle);
-        if (ready && ws.readyState === WS_OPEN) {
-          send({ type: "session.close" });
-          closeTimer = setTimeout(() => ws.terminate(), 15000);
+        if (!ready || ws.readyState !== OPEN) {
+          closing = true;
+          try { ws.terminate(); } catch {}
+          return;
+        }
+        try {
+          send({ type: "session.close", event_id: makeId() });
+          closeTimer = setTimeout(() => {
+            if (!finalized) {
+              closing = true;
+              try { ws.terminate(); } catch {}
+            }
+          }, 15000);
           closeTimer.unref?.();
-        } else ws.terminate();
+        } catch {
+          closing = true;
+          try { ws.terminate(); } catch {}
+        }
       }
     };
+
+    startTimer = setTimeout(() => fail(new Error("A OpenAI não iniciou a sessão GPT-Live. Confira a chave e o acesso ao modelo.")), 15000);
     ws.on("open", () => {
       try {
         const session = {
           model: OPENAI_MODEL,
-          instructions: probe ? "Conexão de verificação. Não inicie conversa." :
-            "Você é a assistente virtual de cobrança do Grupo Top. Converse em português brasileiro, naturalmente, com frases curtas e uma pergunta por vez. Escute interrupções. Delegue ao backend identidade, saldo, divergências, cálculos, propostas, aceites e encerramento. Nunca revele dados sem confirmação, invente valores ou confirme registros não verificados. Siga o resultado das ferramentas e as regras do backend. Não insista após recusa explícita.",
-          audio: { format: { type: "audio/pcm", rate: 24000 }, output: { voice: OPENAI_VOICE } },
-          delegation: probe ? { type: "client" } : {
-            type: "responses", responses: {
-              model: OPENAI_BACKEND_MODEL, instructions: systemInstruction,
-              tools: responseTools(declarations), tool_choice: "auto", parallel_tool_calls: false
+          instructions: probe ? "Verificação técnica de conexão. Não fale nem inicie uma conversa." : liveInstructions(),
+          audio: { format: { type: "audio/pcm", rate: 16000 }, output: { voice: OPENAI_VOICE } },
+          delegation: {
+            type: "responses",
+            responses: {
+              model: OPENAI_BACKEND_MODEL,
+              instructions: systemInstruction || "Verifique a disponibilidade do backend. Não execute ações.",
+              tools: probe ? [] : responseTools(declarations),
+              tool_choice: "auto",
+              parallel_tool_calls: false,
+              reasoning: { effort: "high" },
+              max_output_tokens: 1600
             }
           }
         };
-        if (!probe && opening) session.input = [{ type: "message", role: "developer", content: [{ type: "input_text", text: "Inicie a ligação agora em português. " + opening + " Depois, escute a resposta." }] }];
-        send({ type: "session.start", session });
-      } catch { fail(); }
-    });
-    ws.on("message", data => {
-      try {
-        const event = JSON.parse(data.toString());
-        if (event.type === "session.started" && !ready) {
-          ready = true; settled = true; clearTimeout(startTimer); resolve(adapter);
-        } else if (event.type === "session.closed") {
-          closing = true; clearTimeout(closeTimer); clearTimeout(audioIdle); ws.close();
-          if (!settled) fail();
-        } else if (event.type === "error") {
-          // Never expose provider error bodies (which can contain credentials).
-          if (!ready) fail();
-          else if (!closing) { callbacks.onerror?.(new Error("Erro de sessão ou delegação OpenAI.")); adapter.close(); }
-        } else if (closing || probe) {
-          return;
-        } else if (event.type === "session.input_transcript.delta" && event.delta) {
-          emit({ serverContent: { inputTranscription: { text: event.delta } } });
-        } else if (event.type === "session.output_transcript.delta" && event.delta) {
-          emit({ serverContent: { outputTranscription: { text: event.delta } } });
-        } else if (event.type === "session.output_audio.delta" && event.delta) {
-          emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: event.delta, mimeType: "audio/pcm" } }] } } });
-          // GPT-Live is full duplex; no explicit generation-complete event. Flush
-          // the final partial Astra frame after an output gap, without synthetic nudges.
-          clearTimeout(audioIdle);
-          audioIdle = setTimeout(finishAudio, 160);
-        } else if (event.type === "response.event") {
-          const e = event.event || {};
-          if (e.type === "response.created") {
-            const id = e.response?.id;
-            if (id) toolGroups.set(event.delegation_id, { id: event.delegation_id, responseId: id, calls: new Set(), outputs: new Set(), items: [], complete: false, continued: false });
-          } else if (e.type === "response.output_item.done" && e.item?.type === "function_call") {
-            const group = toolGroups.get(event.delegation_id), item = e.item;
-            if (group && item.call_id && !group.calls.has(item.call_id)) {
-              group.calls.add(item.call_id); callGroups.set(item.call_id, group);
-              group.items.push({ id: item.call_id, name: item.name, args: item.arguments });
-            }
-          } else if (e.type === "response.completed") {
-            const group = toolGroups.get(event.delegation_id);
-            if (group && !group.complete) {
-              group.complete = true;
-              if (group.items.length) {
-                emit({ toolCall: { functionCalls: group.items } });
-                // Reuse existing verified negotiation tools, including deferred investigation.
-                emit({ serverContent: { turnComplete: true } });
-              } else toolGroups.delete(group.id);
-              maybeContinue(group);
-            }
-          } else if (["response.failed", "response.incomplete"].includes(e.type)) {
-            callbacks.onerror?.(new Error("Delegação OpenAI não concluída.")); adapter.close();
-          }
-        }
+        send({ type: "session.start", event_id: makeId(), session });
       } catch {
-        if (!ready) fail();
-        else { callbacks.onerror?.(new Error("Falha no protocolo de voz OpenAI.")); adapter.close(); }
+        fail(new Error("Não foi possível iniciar a sessão GPT-Live."));
       }
     });
-    ws.on("error", () => { if (!ready) fail(); else if (!closing) { callbacks.onerror?.(new Error("Conexão OpenAI interrompida.")); adapter.close(); } });
-    ws.on("unexpected-response", (_req, res) => { res.resume(); fail(); });
+    ws.on("message", data => {
+      let event;
+      try { event = JSON.parse(data.toString()); }
+      catch { if (!ready) fail(new Error("A OpenAI retornou uma resposta inválida.")); return; }
+
+      if (event.type === "session.started") {
+        if (ready) return;
+        ready = true;
+        settled = true;
+        clearTimeout(startTimer);
+        resolve(adapter);
+        if (!probe && opening) {
+          try {
+            send({
+              type: "session.instructions.append",
+              event_id: makeId(),
+              delegation_id: null,
+              content: "Leia exatamente a saudação a seguir, sem introdução nem explicação: <say>" + String(opening).slice(0, 1200) + "</say>"
+            });
+          } catch { callbacks.onerror?.(new Error("Não foi possível iniciar a saudação da ligação.")); }
+        }
+        return;
+      }
+      if (event.type === "session.closed") {
+        finalized = true;
+        clearTimeout(closeTimer);
+        clearTimeout(audioIdle);
+        closing = true;
+        try { ws.close(); } catch {}
+        return;
+      }
+      if (event.type === "error" || event.type === "session.error") {
+        const code = String(event.error?.code || "");
+        const err = code === "responses_validation_failed"
+          ? new Error("A chave foi aceita, mas o backend GPT-6.3 Astra não foi validado neste projeto.")
+          : new Error("A OpenAI rejeitou a configuração da sessão GPT-Live.");
+        if (!ready || probe) fail(err);
+        else {
+          callbacks.onerror?.(err);
+          adapter.close();
+        }
+        return;
+      }
+      if (closing || probe) return;
+
+      if (event.type === "session.input_transcript.delta" && event.delta) {
+        emit({ serverContent: { inputTranscription: { text: event.delta } } });
+      } else if (event.type === "session.output_transcript.delta" && event.delta) {
+        emit({ serverContent: { outputTranscription: { text: event.delta } } });
+      } else if (event.type === "session.output_audio.delta" && event.delta) {
+        lastOutputAt = Date.now();
+        emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: event.delta, mimeType: "audio/pcm;rate=16000" } }] } });
+        clearTimeout(audioIdle);
+        audioIdle = setTimeout(finishAudio, AUDIO_IDLE_MS);
+      } else if (event.type === "response.event") {
+        const nested = event.event || {};
+        const group = getGroup(event.delegation_id);
+        if (nested.type === "response.output_item.done" && nested.item?.type === "function_call") {
+          const item = nested.item;
+          if (item.call_id && !group.calls.has(item.call_id)) {
+            group.calls.add(item.call_id);
+            callGroups.set(item.call_id, group);
+            group.items.push({ id: item.call_id, name: item.name, args: item.arguments });
+          }
+        } else if (nested.type === "response.completed") {
+          group.complete = true;
+          if (group.items.length) {
+            emit({ toolCall: { functionCalls: group.items } });
+            maybeContinue(group);
+            if (!lastOutputAt || Date.now() - lastOutputAt >= AUDIO_IDLE_MS) finishAudio();
+          } else {
+            toolGroups.delete(group.id);
+            if (!lastOutputAt || Date.now() - lastOutputAt >= AUDIO_IDLE_MS) finishAudio();
+          }
+        } else if (nested.type === "response.failed" || nested.type === "response.incomplete") {
+          const err = new Error("O backend de negociação da OpenAI não concluiu a tarefa.");
+          callbacks.onerror?.(err);
+          adapter.close();
+        }
+      }
+    });
+    ws.on("unexpected-response", (_request, response) => {
+      const status = response.statusCode || 0;
+      response.resume();
+      fail(connectionError(status));
+    });
+    ws.on("error", () => {
+      if (!ready) fail(new Error("Não foi possível conectar à OpenAI. Confira a rede e a chave."));
+      else if (!closing) {
+        const err = new Error("A conexão de voz com a OpenAI foi interrompida.");
+        if (probe) validationError = err;
+        else callbacks.onerror?.(err);
+      }
+    });
     ws.on("close", () => {
-      clearTimeout(startTimer); clearTimeout(audioIdle); clearTimeout(closeTimer);
-      if (!settled) fail();
+      clearTimeout(startTimer);
+      clearTimeout(closeTimer);
+      clearTimeout(audioIdle);
+      if (!settled) fail(new Error("A conexão com a OpenAI foi encerrada antes de iniciar."));
       if (ready) callbacks.onclose?.();
     });
   });
 }
+
 export async function validateOpenAIKey(key) {
   const session = await connectOpenAILive({ apiKey: key, probe: true });
-  session.close();
+  try { await session.waitForValidation(); }
+  finally { session.close(); }
 }

@@ -3,12 +3,12 @@ import { readFile, writeFile, rename, mkdir, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export const OPENAI_MODEL = "gpt-live-1.1";
-export const OPENAI_BACKEND_MODEL = "gpt-6-luna";
-export const OPENAI_VOICE = "marin";
+export const OPENAI_BACKEND_MODEL = "gpt-6.3-astra";
+export const OPENAI_VOICE = "bossa";
 export const OPENAI_KEY_FILE = process.env.OPENAI_KEY_FILE || "/data/openai-voice-key.json";
 
 function encryptionKey(secret = process.env.MCP_ENCRYPTION_KEY || "") {
-  if (!/^[0-9a-f]{64}$/i.test(secret)) throw new Error("Armazenamento seguro da chave não configurado no servidor.");
+  if (!/^[0-9a-f]{64}$/i.test(secret)) throw new Error("Armazenamento protegido não configurado.");
   return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(secret, "hex"), Buffer.alloc(0), "astracalls/openai-voice/v1", 32));
 }
 export function normalizeKey(value) {
@@ -28,7 +28,8 @@ export function unsealKey(box, secret) {
   if (b.v !== 1) throw new Error("Formato de chave inválido.");
   const decipher = crypto.createDecipheriv("aes-256-gcm", encryptionKey(secret), Buffer.from(b.iv, "base64"));
   decipher.setAuthTag(Buffer.from(b.tag, "base64"));
-  return normalizeKey(Buffer.concat([decipher.update(Buffer.from(b.data, "base64")), decipher.final()]).toString("utf8"));
+  const plain = Buffer.concat([decipher.update(Buffer.from(b.data, "base64")), decipher.final()]).toString("utf8");
+  return normalizeKey(plain);
 }
 export async function getOpenAIKey(path = OPENAI_KEY_FILE, secret) {
   try { return unsealKey(await readFile(path, "utf8"), secret); }
@@ -51,4 +52,7 @@ export function selectTestProvider(value, configured) {
   if (value !== "openai") throw new Error("Provedor de teste inválido.");
   if (!configured) throw new Error("Configure a chave OpenAI antes de iniciar o teste.");
   return value;
+}
+export function openAIStorageReady(secret = process.env.MCP_ENCRYPTION_KEY || "") {
+  return /^[0-9a-f]{64}$/i.test(secret);
 }
