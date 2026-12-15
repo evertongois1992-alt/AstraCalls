@@ -1,9 +1,12 @@
 // AstraCalls consumes one 960-sample (60 ms) 16 kHz PCM frame per tick.
-// Its capture buffer keeps only four frames; do not send generated audio in bursts.
+// Gemini supplies 24 kHz output; GPT-Live is configured for 16 kHz to match the phone media path.
 export const FRAME_MS = 60;
 export const FRAME_BYTES = 1920;
 export class PcmPlayout {
-  constructor() {
+  constructor({ inputRate = 24000, minStartFrames = 2 } = {}) {
+    if (![16000, 24000].includes(inputRate)) throw new Error("Unsupported PCM input rate.");
+    this.inputRate = inputRate;
+    this.minStartBytes = FRAME_BYTES * Math.max(1, Number(minStartFrames) || 1);
     this.queue = Buffer.alloc(0);
     this.carry = Buffer.alloc(0);
     this.playing = false;
@@ -14,21 +17,28 @@ export class PcmPlayout {
     if (!input.length) return;
     this.finished = false;
     this.stats.inputBytes += input.length;
-    const src = Buffer.concat([this.carry, input]);
-    // Convert continuous 24 kHz little-endian PCM to 16 kHz in 3:2 groups.
-    const groups = Math.floor(src.length / 6);
-    const out = Buffer.alloc(groups * 4);
-    for (let i = 0; i < groups; i++) {
-      const a = src.readInt16LE(i*6), b = src.readInt16LE(i*6+2), c = src.readInt16LE(i*6+4);
-      out.writeInt16LE(a, i*4);
-      out.writeInt16LE(Math.round((b+c)/2), i*4+2);
+    if (this.inputRate === 16000) {
+      const src = Buffer.concat([this.carry, input]);
+      const evenLength = src.length - (src.length % 2);
+      this.carry = Buffer.from(src.subarray(evenLength));
+      if (evenLength) this.queue = Buffer.concat([this.queue, src.subarray(0, evenLength)]);
+    } else {
+      // Convert continuous 24 kHz little-endian PCM to 16 kHz in 3:2 groups.
+      const src = Buffer.concat([this.carry, input]);
+      const groups = Math.floor(src.length / 6);
+      const out = Buffer.alloc(groups * 4);
+      for (let i = 0; i < groups; i++) {
+        const a = src.readInt16LE(i * 6), b = src.readInt16LE(i * 6 + 2), c = src.readInt16LE(i * 6 + 4);
+        out.writeInt16LE(a, i * 4);
+        out.writeInt16LE(Math.round((b + c) / 2), i * 4 + 2);
+      }
+      this.carry = Buffer.from(src.subarray(groups * 6));
+      this.queue = Buffer.concat([this.queue, out]);
     }
-    this.carry = Buffer.from(src.subarray(groups*6));
-    this.queue = Buffer.concat([this.queue, out]);
     this.stats.peakQueuedBytes = Math.max(this.stats.peakQueuedBytes, this.queue.length);
   }
   finish() {
-    if (this.carry.length >= 2) {
+    if (this.inputRate === 24000 && this.carry.length >= 2) {
       const tail = Buffer.alloc(2);
       tail.writeInt16LE(this.carry.readInt16LE(0));
       this.queue = Buffer.concat([this.queue, tail]);
@@ -45,7 +55,7 @@ export class PcmPlayout {
   }
   nextFrame() {
     if (!this.playing) {
-      if (this.queue.length < 2 * FRAME_BYTES && !(this.finished && this.queue.length)) return null;
+      if (this.queue.length < this.minStartBytes && !(this.finished && this.queue.length)) return null;
       this.playing = true;
     }
     if (this.queue.length < FRAME_BYTES && !this.finished) {

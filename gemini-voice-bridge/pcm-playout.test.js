@@ -32,3 +32,20 @@ test("interruption discards queued speech before next response",()=>{
   assert.equal(q.queue.length,0);assert.equal(q.nextFrame(),null);
   q.push(Buffer.alloc(2880));q.finish();assert.equal(q.nextFrame().length,FRAME_BYTES);assert.equal(q.nextFrame(),null);
 });
+
+test("16 kHz GPT-Live audio passes through without resampling",()=>{
+  const q = new PcmPlayout({ inputRate: 16000, minStartFrames: 1 });
+  const input = Buffer.alloc(1920);
+  for (let i=0;i<input.length;i+=2) input.writeInt16LE(2345,i);
+  q.push(input);
+  assert.deepEqual(q.nextFrame(), input);
+  assert.equal(q.nextFrame(), null);
+});
+test("16 kHz mode can start after one frame while Gemini keeps its two-frame prebuffer",()=>{
+  const fast = new PcmPlayout({ inputRate: 16000, minStartFrames: 1 });
+  const standard = new PcmPlayout();
+  fast.push(Buffer.alloc(FRAME_BYTES));
+  standard.push(Buffer.alloc(FRAME_BYTES));
+  assert.equal(fast.nextFrame().length, FRAME_BYTES);
+  assert.equal(standard.nextFrame(), null);
+});
