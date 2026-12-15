@@ -42,6 +42,8 @@ test("promessa: teto no saldo, data, prazo, duplicidade, pedido em revisão", ()
   assert.equal(validatePromise({ ...base, amount: 0, dueDate: "2026-12-19" }).code, "BAD_AMOUNT");
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-10" }).code, "PAST_DATE");
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2027-03-01" }).code, "TOO_FAR");
+  assert.equal(validatePromise({ ...base, amount: 180, dueDate: "2027-01-20" }).code, "TOO_FAR"); // 37 dias: análise
+  assert.equal(validatePromise({ ...base, amount: 180, dueDate: "2027-01-13" }).ok, true);        // 30 dias
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "19/12" }).code, "BAD_DATE");
   assert.equal(validatePromise({ ...base, amount: 80, dueDate: "2026-12-19", options: { ...opts, partial_payment_allowed: false } }).code, "PARTIAL_NOT_ALLOWED");
   assert.equal(validatePromise({ ...base, amount: 100, dueDate: "2026-12-19", existingPromises: [{ order_id: "o1", status: "PENDENTE" }] }).code, "PENDING_EXISTS");

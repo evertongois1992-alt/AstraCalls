@@ -258,8 +258,10 @@ export function validatePromise({ order, amount, dueDate, today, existingPromise
   }
   const days = daysBetween(today, dueDate);
   if (days < 0) return { ok: false, code: "PAST_DATE", message: "A data já passou. Confirme outra data com a cliente." };
-  if (days > options.max_days_ahead) {
-    return { ok: false, code: "TOO_FAR", message: "A empresa aceita promessa para até " + options.max_days_ahead + " dias. Não ofereça prazo maior; se a cliente não conseguir, ofereça passar ao gerente." };
+  // Regra de 15/12: uma data só (tudo ou a entrada) fica em até 30 dias; além disso vai para análise.
+  const maxDays = Math.min(options.max_days_ahead, options.full_payment_max_days || options.max_days_ahead);
+  if (days > maxDays) {
+    return { ok: false, code: "TOO_FAR", message: "Uma data só pode ficar em até " + maxDays + " dias. Se a cliente precisar de mais, diga que vai mandar a proposta para análise." };
   }
   const agreement = agreementBlock({ order, today, existingPromises });
   if (agreement && days > 0) return { ok: false, code: agreement.code, message: agreement.message };
