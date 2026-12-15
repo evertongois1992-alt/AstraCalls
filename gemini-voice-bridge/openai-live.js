@@ -6,6 +6,18 @@ const ENDPOINT = "wss://api.openai.com/v1/live/sessions";
 const OPEN = WebSocket.OPEN;
 const AUDIO_IDLE_MS = 650;
 const TURN_FALLBACK_MS = 2500;
+// 15/12 15h59: a OpenAI manda áudio a ligação inteira, inclusive silêncio (131 s de áudio numa
+// ligação de 132 s). Para a ponte, a IA "nunca parava de falar": a retomada não disparava, o
+// vigia de resposta não via a demora e o desligamento esperava o limite de 15 s depois do
+// "Perfeito". Silêncio só passa como pausa dentro de uma fala; fora dela é descartado.
+const SILENT_PEAK = 64;
+export function isSilentPcm(buffer, peakLimit = SILENT_PEAK) {
+  if (!buffer || buffer.length < 2) return true;
+  for (let i = 0; i + 1 < buffer.length; i += 2) {
+    if (Math.abs(buffer.readInt16LE(i)) > peakLimit) return false;
+  }
+  return true;
+}
 const makeId = () => crypto.randomUUID();
 // 15/12: com "low" cada rodada do backend levou 1,2 a 3 s. "minimal" é mais rápido; se o
 // modelo do backend não aceitar, a sessão volta sozinha para "low" (ver o erro de validação).
@@ -69,7 +81,7 @@ export function connectOpenAILive({
     }
     let ready = false, closing = false, settled = false, finalized = false;
     let closeTimer = null, startTimer = null, audioIdle = null, turnFallback = null;
-    let validationError = null, lastOutputAt = 0;
+    let validationError = null, lastOutputAt = 0, droppedSilence = 0;
     // Medição real da espera: fim da fala da pessoa -> início do backend -> fim do backend -> primeiro áudio.
     let lastInputAt = 0, awaitingAudioSince = 0, reasoningFallbackSent = false;
     const timing = (...args) => { if (!probe) console.log("[LATENCIA] OpenAI", ...args); };
@@ -291,16 +303,24 @@ export function connectOpenAILive({
       } else if (event.type === "session.output_transcript.delta" && event.delta) {
         emit({ serverContent: { outputTranscription: { text: event.delta } } });
       } else if (event.type === "session.output_audio.delta" && event.delta) {
-        lastOutputAt = Date.now();
-        if (awaitingAudioSince) {
-          timing("primeiro áudio depois do backend:", lastOutputAt - awaitingAudioSince, "ms");
-          awaitingAudioSince = 0;
+        const silent = isSilentPcm(Buffer.from(event.delta, "base64"));
+        // Silêncio fora de uma fala é descartado; dentro dela (pausa entre palavras) passa,
+        // mas não segura o fim do turno.
+        if (silent && !audioIdle) { droppedSilence++; return; }
+        if (!silent) {
+          lastOutputAt = Date.now();
+          if (awaitingAudioSince) {
+            timing("primeiro áudio depois do backend:", lastOutputAt - awaitingAudioSince, "ms");
+            awaitingAudioSince = 0;
+          }
+          clearTimeout(turnFallback);
+          turnFallback = null;
         }
-        clearTimeout(turnFallback);
-        turnFallback = null;
         emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: event.delta, mimeType: "audio/pcm;rate=16000" } }] } } });
-        clearTimeout(audioIdle);
-        audioIdle = setTimeout(finishAudio, AUDIO_IDLE_MS);
+        if (!silent) {
+          clearTimeout(audioIdle);
+          audioIdle = setTimeout(finishAudio, AUDIO_IDLE_MS);
+        }
       } else if (event.type === "response.event") {
         const nested = event.event || {};
         const group = getGroup(event.delegation_id);
@@ -349,6 +369,7 @@ export function connectOpenAILive({
       }
     });
     ws.on("close", () => {
+      if (!probe && ready) console.log("OpenAI áudio: trechos de silêncio descartados fora da fala:", droppedSilence);
       clearTimeout(startTimer);
       clearTimeout(closeTimer);
       clearTimeout(audioIdle);

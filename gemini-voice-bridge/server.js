@@ -11,7 +11,7 @@ import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhon
 import { buildSystemInstruction, buildOpening, buildLiveInstructions, BACKEND_VOICE_FORMAT, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { assistantName, isFarewell, outcomeWithoutEndCall } from "./voice-style.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech, checkModelStyle, allowedPaymentOptions } from "./rules.js";
-import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling, inboundMediaReady, expectsCustomerReply, isBackchannel, replyStallAction } from "./conversation-control.js";
+import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling, inboundMediaReady, expectsCustomerReply, isBackchannel, replyStallAction, silenceBackupAction } from "./conversation-control.js";
 import { createCapacity } from "./capacity.js";
 import { parseTestPhones, isTestPhone, maskPhone, listScenarios, planTestOutbound } from "./test-mode.js";
 
@@ -217,7 +217,10 @@ async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
       callState.outcome = { outcome, ended_by: "assistente", callback_time: String(args.callback_time || "").slice(0, 80), note: String(args.note || "").slice(0, 300), at: new Date().toISOString() };
       // Log sem CPF nem valores: só o resultado, para a equipe acompanhar o piloto.
       console.log("Resultado da ligação:", JSON.stringify({ callId, direction: callState.meta.direction, customer: callState.target ? displayName(callState.target.name) : (callState.verifiedCustomer ? displayName(callState.verifiedCustomer.name) : ""), ...callState.outcome }));
-      gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: { ok: true, message: "Ligação será encerrada. Não fale mais nada." } }] });
+      gemini.sendToolResponse({ functionResponses: [{ id: fc.id, name: fc.name, response: { ok: true, message: callState.test?.provider === "openai"
+        // 15/12 15h59 (OpenAI): depois do end_call ela disse só "Perfeito." e ficou calada.
+        ? "A ligação será encerrada depois da sua despedida. Se ainda não se despediu, diga agora, numa frase curta, o que ficou combinado e se despeça. Depois disso, não fale mais nada."
+        : "Ligação será encerrada. Não fale mais nada." } }] });
       scheduleHangup(callId, outcome);
       return;
     }
@@ -440,13 +443,33 @@ async function runCall(callId, meta = {}) {
           pendingTools: callState.turnGate.pendingTools,
           backendBusy: Boolean(gemini.isBusy?.())
         });
+        const backup = action || stall ? null : silenceBackupAction(callState, {
+          now,
+          drained: playout.finished && !playout.playing && playout.queue.length === 0 && astra.bufferedAmount === 0,
+          mediaReady,
+          pendingTools: callState.turnGate.pendingTools,
+          backendBusy: Boolean(gemini.isBusy?.()),
+          lastPlaybackAt: callState.lastAssistantPlaybackAt,
+          recentlyNudged: now - (callState.lastControlActionAt || 0) < 8000 || callState.turnGate.nudges > 0
+        });
+        if (backup) {
+          callState.lastControlActionAt = now;
+          const g = callState.turnGate, t = g.current;
+          // Mostra por que a retomada normal não agiu, para o próximo teste.
+          console.warn("[RETOMADA] reserva:", backup.kind, "após", backup.quietMs, "ms de silêncio; relógio:",
+            JSON.stringify({ completed: t?.completed, interrupted: t?.interrupted, actionTaken: t?.actionTaken, sameTurn: t ? t.customerTurn === g.customerTurn : null }), "chamada", callId);
+          try { gemini.sendRealtimeInput({ text: backup.text }); }
+          catch (err) { console.warn("Falha na retomada de reserva:", String(err.message || err).slice(0, 180)); }
+        }
         if (stall) {
+          callState.lastControlActionAt = now;
           try {
             gemini.sendRealtimeInput({ text: stall.text });
             console.warn("[LATENCIA] IA sem responder", stall.waitedMs, "ms depois da fala da pessoa; pedi a resposta. Chamada", callId);
           } catch (err) { console.warn("Falha no vigia de resposta:", String(err.message || err).slice(0, 180)); }
         }
         if (action) {
+          callState.lastControlActionAt = now;
           try {
             gemini.sendRealtimeInput({ text: action.text });
             if (action.kind === "nudge") console.log("Retomada automática após silêncio:", action.number, "chamada", callId);

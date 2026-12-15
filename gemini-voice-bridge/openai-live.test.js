@@ -145,7 +145,7 @@ test("Live output audio and transcript deltas reach the existing call pipeline",
   const session = await pending;
   socket.server({ type: "session.input_transcript.delta", delta: "Já paguei." });
   socket.server({ type: "session.output_transcript.delta", delta: "Vou verificar." });
-  socket.server({ type: "session.output_audio.delta", delta: Buffer.alloc(1920).toString("base64") });
+  socket.server({ type: "session.output_audio.delta", delta: Buffer.alloc(1920, 3).toString("base64") });
   assert.equal(messages[0].serverContent.inputTranscription.text, "Já paguei.");
   assert.equal(messages[1].serverContent.outputTranscription.text, "Vou verificar.");
   assert.equal(Buffer.from(messages[2].serverContent.modelTurn.parts[0].inlineData.data, "base64").length, 1920);
@@ -194,8 +194,31 @@ test("backend em andamento conta como ocupado; áudio da voz libera o vigia de r
   assert.equal(session.isBusy(), true);
   socket.server({ type: "response.event", delegation_id: "d1", event: { type: "response.completed" } });
   assert.equal(session.isBusy(), true); // resposta pronta esperando virar áudio
-  socket.server({ type: "session.output_audio.delta", delta: Buffer.alloc(320).toString("base64") });
+  socket.server({ type: "session.output_audio.delta", delta: Buffer.alloc(320, 3).toString("base64") });
   assert.equal(session.isBusy(), false);
+  session.close();
+  socket.server({ type: "session.closed", usage: {} });
+});
+
+test("silêncio contínuo da OpenAI não chega à ponte nem segura o fim do turno", async () => {
+  const got = [];
+  const pending = connectOpenAILive({ apiKey: key, Socket: FakeSocket, callbacks: { onmessage(m) { got.push(m); } } });
+  await new Promise(resolve => setImmediate(resolve));
+  const socket = FakeSocket.last;
+  socket.server({ type: "session.started", session: { id: "live-test" } });
+  const session = await pending;
+  const silence = Buffer.alloc(640).toString("base64");
+  const voice = Buffer.alloc(640); voice.writeInt16LE(4000, 0);
+  socket.server({ type: "session.output_audio.delta", delta: silence });
+  assert.equal(got.length, 0); // silêncio antes de qualquer fala: descartado
+  socket.server({ type: "session.output_audio.delta", delta: voice.toString("base64") });
+  socket.server({ type: "session.output_audio.delta", delta: silence }); // pausa dentro da fala: passa
+  assert.equal(got.filter(m => m.serverContent?.modelTurn).length, 2);
+  await new Promise(r => setTimeout(r, 750));
+  assert.ok(got.some(m => m.serverContent?.turnComplete), "o turno termina mesmo com silêncio chegando");
+  const before = got.length;
+  socket.server({ type: "session.output_audio.delta", delta: silence });
+  assert.equal(got.length, before); // silêncio depois da fala: descartado
   session.close();
   socket.server({ type: "session.closed", usage: {} });
 });
