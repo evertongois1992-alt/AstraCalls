@@ -87,10 +87,12 @@ test("GPT-Live starts with the official session protocol, backend delegation and
   assert.equal(socket.sent[0].session.audio.format.rate, 16000);
   assert.equal(socket.sent[0].session.audio.output.voice, "bossa");
   assert.equal(socket.sent[0].session.delegation.responses.model, "gpt-6.3-astra");
+  assert.equal(socket.sent[0].session.input[0].role, "developer");
+  assert.equal(socket.sent[0].session.input[0].content[0].type, "input_text");
+  assert.match(socket.sent[0].session.input[0].content[0].text, /Olá, tudo bem/);
   socket.server({ type: "session.started", session: { id: "live-test" } });
   const session = await pending;
-  assert.equal(socket.sent[1].type, "session.instructions.append");
-  assert.match(socket.sent[1].content, /Olá, tudo bem/);
+  assert.equal(socket.sent.length, 1);
   session.close();
   socket.server({ type: "session.closed", usage: {} });
 });

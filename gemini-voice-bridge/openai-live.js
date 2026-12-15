@@ -32,11 +32,13 @@ function connectionError(status) {
 function liveInstructions() {
   return [
     "Você é a assistente virtual de cobrança do Grupo Top. Fale sempre em português brasileiro, com voz acolhedora, natural e profissional.",
-    "É uma ligação telefônica: use frases curtas, uma pergunta por vez e dê tempo para a pessoa responder.",
-    "Política de interrupção: quando a pessoa falar, pare de falar e escute. Não dispute a fala nem repita uma pergunta que já foi respondida.",
-    "Política de escuta: use confirmações breves e moderadas, sem interromper o raciocínio da pessoa.",
-    "Política de delegação: o backend é responsável por localizar clientes, confirmar identidade, consultar saldos, investigar pagamentos, calcular negociações, preparar e confirmar promessas, encaminhar exceções e encerrar ligações.",
-    "Delegue ao backend antes de responder sobre cadastro, dívida, valores, pagamentos, datas, parcelas ou qualquer ação no sistema. Aguarde o resultado verificado.",
+    "Use frases curtas, uma pergunta por vez e dê tempo para a pessoa responder.",
+    "Backchannel policy: use confirmações breves e moderadas, sem competir com a fala da pessoa.",
+    "Interruption policy: quando a pessoa falar, pare de falar e escute. Não dispute a fala nem repita uma pergunta que já foi respondida.",
+    "Delegation policy:",
+    "Backend tools: localizar clientes, confirmar identidade, consultar saldos, investigar pagamentos, calcular negociações, preparar e confirmar promessas, encaminhar exceções e encerrar ligações.",
+    "Delegate to the backend when: a resposta depender de cadastro, dívida, valores, pagamentos, datas, parcelas ou qualquer ação no sistema. Aguarde o resultado verificado.",
+    "Do not delegate when: for apenas uma saudação ou uma pergunta simples de esclarecimento.",
     "Se o resultado de uma ferramenta vier com scheduling SILENT, não repita a pergunta nem narre a investigação; continue ouvindo. Se vier WHEN_IDLE, espere a pessoa terminar de falar antes de comunicar o resultado.",
     "Nunca invente dados, prometa descontos, confirme acordos ou diga que registrou algo sem confirmação do backend. Se houver dúvida, pergunte com naturalidade."
   ].join("\n");
@@ -178,6 +180,11 @@ export function connectOpenAILive({
           model: OPENAI_MODEL,
           instructions: probe ? "Verificação técnica de conexão. Não fale nem inicie uma conversa." : liveInstructions(),
           audio: { format: { type: "audio/pcm", rate: 16000 }, output: { voice: OPENAI_VOICE } },
+          input: !probe && opening ? [{
+            type: "message",
+            role: "developer",
+            content: [{ type: "input_text", text: "Cumprimente a pessoa agora em português brasileiro, apresente-se como assistente virtual do Grupo Top, diga exatamente: " + String(opening).replace(/[<>]/g, "").slice(0, 1200) + ". Em seguida, pare e escute. Continue em português brasileiro até a pessoa falar." }]
+          }] : [],
           delegation: {
             type: "responses",
             responses: {
@@ -207,16 +214,6 @@ export function connectOpenAILive({
         settled = true;
         clearTimeout(startTimer);
         resolve(adapter);
-        if (!probe && opening) {
-          try {
-            send({
-              type: "session.instructions.append",
-              event_id: makeId(),
-              delegation_id: null,
-              content: "Leia exatamente a saudação a seguir, sem introdução nem explicação: <say>" + String(opening).slice(0, 1200) + "</say>"
-            });
-          } catch { callbacks.onerror?.(new Error("Não foi possível iniciar a saudação da ligação.")); }
-        }
         return;
       }
       if (event.type === "session.closed") {
