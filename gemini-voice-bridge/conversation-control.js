@@ -75,6 +75,36 @@ export function replyStallAction(state, { now = Date.now(), replyMs = 4000, drai
   return { kind: "reply_stall", waitedMs: now - spokeAt, text: replyStallInstruction(state.lastUserUtterance) };
 }
 
+// Reserva da retomada. A retomada normal depende do relógio de turnos; quando ele trava
+// (15/12: OpenAI mandando silêncio sem parar; Gemini cortado pelo eco da própria voz), a
+// conversa ficava parada até a pessoa falar. Esta reserva olha só o que aconteceu de fato:
+// quando a IA soltou voz pela última vez e quando a pessoa falou pela última vez.
+export const SILENCE_BACKUP_MS = 6000;
+export const CUT_FINISH_MS = 1500;
+export function silenceBackupAction(state, { now = Date.now(), drained = true, mediaReady = true, pendingTools = 0,
+  backendBusy = false, lastPlaybackAt = 0, recentlyNudged = false, backupMs = SILENCE_BACKUP_MS } = {}) {
+  const spokeAt = Number(state.lastAudioAt || 0);
+  if (!spokeAt || !mediaReady || !drained || pendingTools || backendBusy || recentlyNudged) return null;
+  if (Number(state.lastCustomerSpeechAt || 0) > spokeAt) return null; // a pessoa respondeu: é com o vigia de resposta
+  const turn = state.modelTurnCount || 0;
+  if (state.silenceBackupTurn === turn || (state.silenceBackups || 0) >= 4) return null;
+  const quiet = now - Math.max(spokeAt, Number(lastPlaybackAt || 0));
+  const text = state.modelTurnText || "";
+  let action = null;
+  if (sentenceLooksCut(text) && quiet >= CUT_FINISH_MS) action = { kind: "finish_sentence", text: FINISH_SENTENCE_INSTRUCTION };
+  else if (expectsCustomerReply(text) && quiet >= backupMs) action = { kind: "nudge_backup", text: silenceNudgeInstruction(1) };
+  if (!action) return null;
+  state.silenceBackupTurn = turn;
+  state.silenceBackups = (state.silenceBackups || 0) + 1;
+  return { ...action, quietMs: quiet };
+}
+
+// Depois de uma proposta a pessoa costuma pensar: a primeira retomada espera mais.
+export function looksLikeOffer(text) {
+  return /\b(reais|parcela|parcelas|vezes|entrada|metade|restante|a vista)\b/.test(normalized(text));
+}
+export const OFFER_FIRST_NUDGE_MS = 5000;
+
 // Single conversation clock. generationComplete drains audio but only
 // turnComplete opens a window for a reminder. Noise never resets the budget.
 export class ConversationTurnGate {
@@ -148,7 +178,7 @@ export class ConversationTurnGate {
       return { kind: "finish_sentence", text: FINISH_SENTENCE_INSTRUCTION };
     }
     if (!t.hadAudio || (!expectsCustomerReply(t.text) && this.nudges !== 1) || this.nudges >= 2) return null;
-    const delay = this.nudges === 0 ? this.firstMs : this.secondMs;
+    const delay = this.nudges === 0 ? (looksLikeOffer(t.text) ? Math.max(this.firstMs, OFFER_FIRST_NUDGE_MS) : this.firstMs) : this.secondMs;
     if (now - quietSince < delay) return null;
     // Hard burst limit even if echo/late transcription looks like new speech.
     this.recentNudges = this.recentNudges.filter(at => now - at < 8000);
