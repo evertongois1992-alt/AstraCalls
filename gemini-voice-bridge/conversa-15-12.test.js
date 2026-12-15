@@ -3,7 +3,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { identityAffirmative, buildNegotiationOffer, allowedPaymentOptions, checkModelStyle, appendModelTranscript, appendUserTranscript } from "./rules.js";
+import { identityAffirmative, affirmative, buildNegotiationOffer, allowedPaymentOptions, checkModelStyle, appendModelTranscript, appendUserTranscript } from "./rules.js";
+import { ConversationTurnGate, sentenceLooksCut } from "./conversation-control.js";
 import { buildSystemInstruction, buildLiveInstructions } from "./call-script.js";
 import { outcomeWithoutEndCall } from "./voice-style.js";
 
@@ -31,7 +32,7 @@ test("erro 03: 'hoje não' busca a data mais próxima, não o prazo máximo", ()
 });
 
 test("erro 04: antes dos valores, pergunta se a divisão cabe", () => {
-  assert.match(prompt, /Antes dos valores, veja se a divisão cabe/);
+  assert.match(prompt, /Ofereça UMA condição e pergunte se cabe, antes de pedir data/);
 });
 
 test("erro 05: 'tudo em 3/2' vira contraproposta: metade em 3/1 e o resto em 3/2, sem gerente", () => {
@@ -72,4 +73,64 @@ test("Gemini 15/12: 'hablando' é pego e o roteiro manda só português", () => 
   const cs = {};
   appendModelTranscript(cs, "Olá, tudo bem? Estou hablando com a Rosana?");
   assert.deepEqual(checkModelStyle(cs.modelTurnText, cs).map(v => v.id), ["idioma"]);
+});
+
+// ---- Segundo teste de 15/12 (12h09 OpenAI, 12h12 Gemini), depois da publicação ----
+
+test("12h09: 'Autorizo' é um sim (antes a IA pediu 'diga sim' de novo)", () => {
+  for (const yes of ["Autorizo", "autorizo sim", "Pode mandar", "Claro", "Com certeza", "Aceito"]) assert.equal(affirmative(yes), true, yes);
+  for (const no of ["Não autorizo", "Não, espera", "Deixa eu pensar"]) assert.equal(affirmative(no), false, no);
+});
+
+test("12h09: frase de espera disfarçada também é pega", () => {
+  const cs = {};
+  for (const fala of ["Certo, deixa eu ver uma opção aqui pra você.", "Entendi. Deixa eu dar uma olhadinha.", "Claro. Deixa eu conferir isso pra você.", "Ok. Só um segundo.", "Perfeito, obrigada. Só um segundinho."]) {
+    appendUserTranscript(cs, "ok");
+    appendModelTranscript(cs, fala);
+    checkModelStyle(cs.modelTurnText, cs);
+  }
+  assert.equal(cs.styleCounts.frase_de_espera, 5);
+  for (const text of [script, live]) assert.match(text, /"deixa eu ver aqui", "deixa eu conferir", "deixa eu dar uma olhadinha"/);
+});
+
+test("12h09: oferece uma condição e pergunta se cabe, antes de pedir o dia", () => {
+  assert.match(prompt, /Ofereça UMA condição e pergunte se cabe, antes de pedir data/);
+  assert.match(prompt, /Só depois do sim pergunte o dia/);
+});
+
+test("12h09: 'só consigo começar em 30 dias' + 3 vezes: explica o motivo e oferece o que cabe", () => {
+  const r = buildNegotiationOffer({ ...base, kind: "MONTHLY", firstDueDate: "2027-01-14" });
+  assert.equal(r.code, "FIRST_DATE_OUTSIDE_LIMIT");
+  assert.match(r.message, /primeira parcela fica em até 7 dias/);
+  assert.match(r.message, /ofereça o que cabe: uma entrada em até 30 dias e o resto em até 60 dias/);
+  assert.equal(buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS", firstDueDate: "2027-01-14", secondDueDate: "2027-02-13" }).ok, true);
+  assert.match(prompt, /diga o motivo em uma frase simples e já ofereça a que cabe/);
+});
+
+test("12h09: a voz da OpenAI explica as condições sem delegar e espera em silêncio", () => {
+  assert.match(live, /quer saber como pode pagar, quanto fica dividido ou por que uma condição não dá/);
+  assert.match(live, /Enquanto o backend trabalha: fique em silêncio/);
+  assert.match(live, /\[CONTROLE_INTERNO\] são contexto interno/);
+});
+
+test("12h12 Gemini: frase cortada pede para terminar a frase, não 'Pode falar, estou te ouvindo'", () => {
+  assert.equal(sentenceLooksCut("Se a gente dividir, você consegue metade agora no começo"), true);
+  assert.equal(sentenceLooksCut("Você consegue ainda nesta semana?"), false);
+  const gate = new ConversationTurnGate({ firstMs: 3000, secondMs: 4500 });
+  gate.begin(1000); gate.observeAudio(1000);
+  gate.observeText("Se a gente dividir, você consegue metade agora no começo", 1000);
+  gate.complete(1100);
+  assert.equal(gate.takeAction({ now: 1700, drained: true }), null);
+  const a = gate.takeAction({ now: 2400, drained: true });
+  assert.equal(a.kind, "finish_sentence");
+  assert.match(a.text, /Termine a frase/);
+});
+
+test("12h12 Gemini: com pergunta completa, a retomada espera 3 s (antes 1,2 s)", () => {
+  const gate = new ConversationTurnGate({ firstMs: 3000, secondMs: 4500 });
+  gate.begin(1000); gate.observeAudio(1000);
+  gate.observeText("Você consegue ainda nesta semana, ou qual dia fica bom?", 1000);
+  gate.complete(1100);
+  assert.equal(gate.takeAction({ now: 2400, drained: true }), null);
+  assert.equal(gate.takeAction({ now: 4200, drained: true }).kind, "nudge");
 });

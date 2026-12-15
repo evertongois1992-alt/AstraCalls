@@ -7,8 +7,10 @@ const OPEN = WebSocket.OPEN;
 const AUDIO_IDLE_MS = 650;
 const TURN_FALLBACK_MS = 2500;
 const makeId = () => crypto.randomUUID();
-const reasoning = String(process.env.OPENAI_BACKEND_REASONING || "low").toLowerCase();
-const BACKEND_REASONING = ["minimal", "low", "medium", "high"].includes(reasoning) ? reasoning : "low";
+// 15/12: com "low" cada rodada do backend levou 1,2 a 3 s. "minimal" é mais rápido; se o
+// modelo do backend não aceitar, a sessão volta sozinha para "low" (ver o erro de validação).
+const reasoning = String(process.env.OPENAI_BACKEND_REASONING || "minimal").toLowerCase();
+const BACKEND_REASONING = ["minimal", "low", "medium", "high"].includes(reasoning) ? reasoning : "minimal";
 
 export function normalizeSchema(schema) {
   if (Array.isArray(schema)) return schema.map(normalizeSchema);
@@ -69,7 +71,7 @@ export function connectOpenAILive({
     let closeTimer = null, startTimer = null, audioIdle = null, turnFallback = null;
     let validationError = null, lastOutputAt = 0;
     // Medição real da espera: fim da fala da pessoa -> início do backend -> fim do backend -> primeiro áudio.
-    let lastInputAt = 0, awaitingAudioSince = 0;
+    let lastInputAt = 0, awaitingAudioSince = 0, reasoningFallbackSent = false;
     const timing = (...args) => { if (!probe) console.log("[LATENCIA] OpenAI", ...args); };
     const toolGroups = new Map();
     const callGroups = new Map();
@@ -246,6 +248,16 @@ export function connectOpenAILive({
       }
       if (event.type === "error" || event.type === "session.error") {
         const code = String(event.error?.code || "");
+        // A documentação diz que a sessão continua aberta e a configuração pode ser corrigida
+        // com session.update: tenta "low" uma vez antes de desistir.
+        if (code === "responses_validation_failed" && !probe && !reasoningFallbackSent && BACKEND_REASONING !== "low" && ws.readyState === OPEN) {
+          reasoningFallbackSent = true;
+          console.warn("OpenAI: backend recusou raciocínio", BACKEND_REASONING, "- voltando para low");
+          try {
+            ws.send(JSON.stringify({ type: "session.update", event_id: makeId(), session: { delegation: { type: "responses", responses: { reasoning: { effort: "low" } } } } }));
+            return;
+          } catch {}
+        }
         const err = code === "responses_validation_failed"
           ? new Error("A chave foi aceita, mas o backend GPT-6.3 Astra não foi validado neste projeto.")
           : new Error("A OpenAI rejeitou a configuração da sessão GPT-Live.");

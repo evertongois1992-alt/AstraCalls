@@ -514,3 +514,17 @@ test("resposta ambígua pede esclarecimento uma vez, pelo nome", async () => {
   assert.equal(r.code, "IDENTITY_CLARIFY_ONCE");
   assert.match(r.message, /Desculpa, é a Rosana mesmo\?/);
 });
+
+test("12h09: com a identidade confirmada, as condições já vêm calculadas (sem rodada extra do backend)", async () => {
+  const st = outbound();
+  st.test = { scenario: "nota_vencida", promisesEnabled: false };
+  say(st, "Isso, ela mesmo");
+  const r = await vt.executeVoiceFunction("confirm_called_person", {}, st);
+  assert.equal(r.verified, true);
+  assert.match(r.negotiation_menu, /CONDIÇÕES QUE O SISTEMA JÁ CALCULOU/);
+  assert.match(r.negotiation_menu, /Em duas partes: a metade \(R\$ 206,45\)/);
+  assert.match(r.negotiation_menu, /pode descer até R\$ 123,87/);
+  assert.match(r.negotiation_menu, /Parcelado: 3 vezes sem juros/);
+  assert.match(r.negotiation_menu, /no parcelado a primeira é em até 7 dias/);
+  assert.equal(vt.negotiationMenu({ ...st, paymentClaimDetected: true }), null); // contestação: nada de oferta
+});
