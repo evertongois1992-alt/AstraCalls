@@ -322,6 +322,42 @@ export function buildAccountSummary({ customer, data_status, today, orderRows, p
   return summary;
 }
 
+// Condições que o código já calculou para a cliente confirmada, em português falado.
+// Vai junto da conta (os dois provedores) e, na OpenAI, também para a voz, que assim
+// explica as condições sem esperar o backend. Nada aqui é registro: é só o que pode ser oferecido.
+const brl = v => "R$ " + Number(v).toFixed(2).replace(".", ",");
+const dm = ymd => { const [, m, d] = String(ymd).split("-"); return d + "/" + m; };
+export function negotiationMenu(callState) {
+  const acc = callState.accountSummary;
+  if (!acc || !callState.verifiedCustomer || callState.paymentClaimDetected) return null;
+  const options = allowedPaymentOptions(process.env, { test: Boolean(callState.test) });
+  const today = todayLocal();
+  const orders = (acc.orders || []).filter(isCollectible).slice(0, 3);
+  if (!orders.length) return null;
+  const lines = [];
+  for (const o of orders) {
+    const base = { order: o, today, options, promisesStatus: acc.data_status?.promises, existingPromises: acc.promises };
+    const label = "Pedido " + o.ref + (o.segment ? " (" + o.segment + (o.seller_first_name ? ", vendedor " + o.seller_first_name : "") + ")" : "") + ", saldo " + brl(o.balance);
+    const full = buildNegotiationOffer({ ...base, kind: "FULL" });
+    if (!full.ok) { lines.push("- " + label + ": não negociar pela ligação (" + full.message + ")"); continue; }
+    const fullLimit = new Date(today + "T12:00:00Z"); fullLimit.setUTCDate(fullLimit.getUTCDate() + options.full_payment_max_days);
+    lines.push("- " + label + ".");
+    lines.push("  - Tudo de uma vez: hoje ou até " + dm(fullLimit.toISOString().slice(0, 10)) + ".");
+    const two = buildNegotiationOffer({ ...base, kind: "TWO_PAYMENTS" });
+    if (two.ok) {
+      const remLimit = new Date(today + "T12:00:00Z"); remLimit.setUTCDate(remLimit.getUTCDate() + options.partial_remainder_max_days);
+      lines.push("  - Em duas partes: a metade (" + brl(two.payments[0].amount) + ") até " + dm(fullLimit.toISOString().slice(0, 10)) + " e o resto até " + dm(remLimit.toISOString().slice(0, 10)) + ". Se ela não conseguir a metade, a entrada pode descer até " + brl(two.min_entry) + ".");
+    } else lines.push("  - Em duas partes: não (" + two.message + ")");
+    const monthly = buildNegotiationOffer({ ...base, kind: "MONTHLY" });
+    if (monthly.ok) {
+      const firstLimit = new Date(today + "T12:00:00Z"); firstLimit.setUTCDate(firstLimit.getUTCDate() + options.monthly_first_max_days);
+      lines.push("  - Parcelado: " + monthly.payments.length + " vezes sem juros de cerca de " + brl(monthly.payments[monthly.payments.length - 1].amount) + ", a primeira até " + dm(firstLimit.toISOString().slice(0, 10)) + " (no parcelado a primeira é em até " + options.monthly_first_max_days + " dias; se ela só puder começar depois, ofereça as duas partes).");
+    } else if (monthly.code !== "USE_TWO_PAYMENTS") lines.push("  - Parcelado: não (" + monthly.message + ")");
+  }
+  lines.push("- Fora disso (tudo depois de " + options.full_payment_max_days + " dias, entrada abaixo do mínimo, mais de " + options.monthly_max_payments + " parcelas): diga que vai mandar a proposta para análise da equipe.");
+  return "CONDIÇÕES QUE O SISTEMA JÁ CALCULOU PARA ESTA CLIENTE (use na conversa; não leia tudo de uma vez):\n" + lines.join("\n");
+}
+
 // Pedidos não vieram inteiros: a IA não pode falar de valores (nem de "zero").
 function accountUnavailable() {
   return {
@@ -621,7 +657,8 @@ export async function executeVoiceFunction(name, args, callState, services = {})
       callState.identityClarification = null;
       const account = await checkedAccount(callState.verifiedCustomer, callState);
       if (!account) return { ok: false, verified: true, ...accountUnavailable() };
-      return { ok: true, verified: true, account, message: "Identidade confirmada. Diga o motivo de forma natural, com base na conta abaixo. Não leia a lista: fale do que importa." };
+      const menu = negotiationMenu(callState);
+      return { ok: true, verified: true, account, ...(menu ? { negotiation_menu: menu } : {}), message: "Identidade confirmada. Diga o motivo de forma natural, com base na conta abaixo. Não leia a lista: fale do que importa. As condições já calculadas estão em negotiation_menu: use-as para explicar e oferecer sem calcular de novo; só chame prepare_negotiation_offer quando a cliente escolher uma condição ou disser uma data." };
     }
     case "get_allowed_payment_options": {
       return { ok: true, ...allowedPaymentOptions(process.env, { test: Boolean(callState.test) }), message: "Distinga oferta comercial de registro financeiro. Calcule com prepare_negotiation_offer." };

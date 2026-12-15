@@ -11,8 +11,9 @@ const NEGATION = /\b(nao|negativo|errado|engano|deixa|espera|aguarda|cancela)\b/
 export function affirmative(text) {
   const t = norm(text);
   if (!t || NEGATION.test(t)) return false;
-  return /^(sim|pode|pode sim|confirmo|isso|isso mesmo|correto|certo|esta certo|esta correto|combinado|ta bom|ta|tudo bem|fechado|beleza|ok|aham)(\b|$)/.test(t)
-    || /\b(pode registrar|pode gerar|pode fazer|confirmo|pode encaminhar|pode enviar|pode passar|pode mandar)\b/.test(t);
+  // 15/12: "Autorizo" não era reconhecido e a IA pediu "diga sim" de novo.
+  return /^(sim|pode|pode sim|confirmo|isso|isso mesmo|correto|certo|esta certo|esta correto|combinado|ta bom|ta|tudo bem|fechado|fechou|beleza|ok|aham|uhum|autorizo|autorizado|esta autorizado|ta autorizado|claro|claro que sim|com certeza|aceito|concordo|positivo|perfeito|manda|pode mandar|quero|quero sim)(\b|$)/.test(t)
+    || /\b(pode registrar|pode gerar|pode fazer|confirmo|pode encaminhar|pode enviar|pode passar|pode mandar|eu autorizo|autorizo sim|sim autorizo|eu aceito|eu concordo)\b/.test(t);
 }
 
 // "Estou falando com a Maria?" -> resposta que confirma ser a pessoa.
@@ -170,7 +171,7 @@ export function buildNegotiationOffer({ order, today, kind, firstDueDate, second
     const maxN = options.monthly_max_payments;
     if (!options.partial_payment_allowed || total < 2 * floor) return fail("USE_TWO_PAYMENTS", "Para este saldo, use pagamento integral ou duas partes.");
     if (daysBetween(today, due) > options.monthly_first_max_days) {
-      return fail("FIRST_DATE_OUTSIDE_LIMIT", "No parcelamento, a primeira parcela fica em até " + options.monthly_first_max_days + " dias (" + addDays(today, options.monthly_first_max_days) + ").");
+      return fail("FIRST_DATE_OUTSIDE_LIMIT", "No parcelado, a primeira parcela fica em até " + options.monthly_first_max_days + " dias (" + addDays(today, options.monthly_first_max_days) + "). Explique isso numa frase e ofereça o que cabe: uma entrada em até " + options.full_payment_max_days + " dias e o resto em até " + options.partial_remainder_max_days + " dias (TWO_PAYMENTS).");
     }
     const entry = firstAmount == null ? null : cents(firstAmount);
     if (firstAmount != null && (!entry || entry < floor || entry >= total)) return fail("AMOUNT_OUTSIDE_LIMIT", "Cada parcela precisa ter pelo menos " + money(floor) + ".");
@@ -286,7 +287,7 @@ const CLAIMS = [
 // o servidor só registra no log e manda o lembrete junto da próxima resposta de ferramenta.
 const STYLE_RULES = [
   { id: "idioma", re: /\b(hablando|hablar|usted|ustedes|gracias|estoy|senora|buenos|buenas|llamo|llamando|quiere|necesita|puede)\b/, fix: "Fale só em português do Brasil, sem nenhuma palavra em espanhol." },
-  { id: "frase_de_espera", re: /\b(um momento|um instante|um minutinho|so um minuto|um minuto por favor|aguarde|aguarda um pouco)\b/, fix: "Não use frase de espera como 'um momento', 'um instante' ou 'só um minutinho'; responda direto." }
+  { id: "frase_de_espera", re: /\b(um momento|um momentinho|um instante|um minutinho|so um minuto|um minuto por favor|so um segundo|so um segundinho|um segundinho|aguarde|aguarda um pouco|deixa eu (?:ver|conferir|checar|verificar|olhar|consultar|dar uma olhad\w*)|vou (?:ver|conferir|verificar|consultar) aqui)\b/, fix: "Não use frase de espera, nem disfarçada ('deixa eu ver aqui', 'só um segundinho'); responda direto." }
 ];
 export function checkModelStyle(text, callState) {
   const t = norm(text);

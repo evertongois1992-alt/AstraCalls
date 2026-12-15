@@ -7,7 +7,7 @@ import { OPENAI_MODEL, OPENAI_BACKEND_MODEL, OPENAI_VOICE, normalizeKey, getOpen
 import { connectOpenAILive, validateOpenAIKey } from "./openai-live.js";
 import { PcmPlayout, FRAME_MS } from "./pcm-playout.js";
 import { beginMcpOAuth, completeMcpOAuth, connectCodeMatches, mcpConnected } from "./mcp-client.js";
-import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible } from "./voice-tools.js";
+import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhone, loadCustomerAccount, isCollectible, negotiationMenu } from "./voice-tools.js";
 import { buildSystemInstruction, buildOpening, buildLiveInstructions, BACKEND_VOICE_FORMAT, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { assistantName, isFarewell, outcomeWithoutEndCall } from "./voice-style.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech, checkModelStyle, allowedPaymentOptions } from "./rules.js";
@@ -38,8 +38,12 @@ const AGENT_PROMPT = SYSTEM_INSTRUCTION || await readFile(new URL("./agente-prom
 const thinkingLevel = String(process.env.GEMINI_THINKING_LEVEL || "minimal").toLowerCase();
 const GEMINI_THINKING_LEVEL = ["minimal", "low", "medium", "high"].includes(thinkingLevel) ? thinkingLevel : "minimal";
 const GEMINI_THINKING_CONFIG = GEMINI_MODEL.includes("gemini-4-live") ? { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } } : {};
-const SILENCE_NUDGE_FIRST_MS = Math.max(800, Math.min(2000, Number(process.env.SILENCE_NUDGE_FIRST_MS || 1200)));
-const SILENCE_NUDGE_SECOND_MS = Math.max(1500, Math.min(3500, Number(process.env.SILENCE_NUDGE_SECOND_MS || 2200)));
+// 15/12: com 1,2 s a ponte "acordava" a IA enquanto a cliente ainda pensava numa pergunta de dinheiro.
+const SILENCE_NUDGE_FIRST_MS = Math.max(800, Math.min(6000, Number(process.env.SILENCE_NUDGE_FIRST_MS || 3000)));
+const SILENCE_NUDGE_SECOND_MS = Math.max(1500, Math.min(8000, Number(process.env.SILENCE_NUDGE_SECOND_MS || 4500)));
+// Fim de fala do Gemini (opcional, para teste de demora): END_SENSITIVITY_HIGH responde mais cedo.
+const GEMINI_END_SENSITIVITY = ["END_SENSITIVITY_HIGH", "END_SENSITIVITY_LOW"].includes(process.env.GEMINI_END_SENSITIVITY) ? process.env.GEMINI_END_SENSITIVITY : null;
+const GEMINI_SILENCE_MS = Number(process.env.GEMINI_SILENCE_MS) >= 200 && Number(process.env.GEMINI_SILENCE_MS) <= 2000 ? Number(process.env.GEMINI_SILENCE_MS) : null;
 const VOICE_ACTIVITY_RMS_THRESHOLD = Math.max(60, Math.min(1200, Number(process.env.VOICE_ACTIVITY_RMS_THRESHOLD || 150)));
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 // Nome que a assistente diz se perguntarem (vazio: "a assistente do Grupo Top").
@@ -241,6 +245,16 @@ async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
       } else sourceTurn.deferred.push(item);
       return;
     }
+    // OpenAI: a voz recebe as condições já calculadas logo após a identidade, para explicar
+    // e oferecer sem esperar duas rodadas do backend (15/12: 3 a 5 s por fala).
+    if (callState.test?.provider === "openai" && response.verified === true && !callState.liveFactsSent) {
+      const menu = negotiationMenu(callState);
+      if (menu) {
+        callState.liveFactsSent = true;
+        try { gemini.sendRealtimeInput({ text: "[CONTROLE_INTERNO] Contexto para as próximas falas; não fale nada só por causa deste aviso.\n" + menu }); }
+        catch (err) { console.warn("Falha ao passar as condições para a voz:", String(err.message || err).slice(0, 160)); }
+      }
+    }
     // Campo da resposta da API, não parte do conteúdo que o modelo recebe.
     const scheduling = NON_BLOCKING_TOOLS.has(fc.name) ? { scheduling: silent ? "SILENT" : "WHEN_IDLE" } : {};
     try {
@@ -317,7 +331,9 @@ async function runCall(callId, meta = {}) {
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } } },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
-      realtimeInputConfig: { automaticActivityDetection: { disabled: false } }
+      realtimeInputConfig: { automaticActivityDetection: { disabled: false,
+        ...(GEMINI_END_SENSITIVITY ? { endOfSpeechSensitivity: GEMINI_END_SENSITIVITY } : {}),
+        ...(GEMINI_SILENCE_MS ? { silenceDurationMs: GEMINI_SILENCE_MS } : {}) } }
     };
   const callbacks = {
       onmessage: (message) => {
@@ -416,6 +432,7 @@ async function runCall(callId, meta = {}) {
           try {
             gemini.sendRealtimeInput({ text: action.text });
             if (action.kind === "nudge") console.log("Retomada automática após silêncio:", action.number, "chamada", callId);
+            else if (action.kind === "finish_sentence") console.log("Frase da IA ficou cortada; pedi para terminar:", callId);
             else console.log("Correção de fala aplicada entre turnos:", callId);
           } catch (err) { console.warn("Falha no controle de conversa:", String(err.message || err).slice(0, 180)); }
         }

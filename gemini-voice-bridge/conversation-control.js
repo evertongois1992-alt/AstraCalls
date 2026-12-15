@@ -19,6 +19,14 @@ function normalized(text) {
   return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 }
 
+// 15/12 (Gemini): o turno acabou em "metade agora no começo", sem ponto. Frase cortada
+// recebe um pedido para terminar a frase, não um "Pode falar, estou te ouvindo".
+export function sentenceLooksCut(text) {
+  const t = String(text || "").trim();
+  return t.length >= 12 && !/[?.!…:;]["”')\]]*$/.test(t);
+}
+export const FINISH_SENTENCE_INSTRUCTION = "[CONTROLE_INTERNO] Sua última frase ficou incompleta. Termine a frase com naturalidade, sem recomeçar do início e sem comentar este aviso.";
+
 export function expectsCustomerReply(text) {
   const raw = String(text || "").trim();
   if (!raw) return false;
@@ -30,7 +38,7 @@ export function expectsCustomerReply(text) {
 
 export function silenceNudgeInstruction(number) {
   if (number === 1) {
-    return "[CONTROLE_INTERNO] A cliente ficou em silêncio. Retome com uma frase curta e natural, por exemplo: 'Pode falar, estou te ouvindo'. Não responda pela pessoa nem repita a pergunta literalmente.";
+    return "[CONTROLE_INTERNO] A cliente ficou em silêncio depois da sua pergunta. Retome com uma frase curta e natural ligada ao assunto, por exemplo: 'E aí, o que você acha?'. Não responda pela pessoa nem repita a pergunta literalmente.";
   }
   return "[CONTROLE_INTERNO] A cliente continua em silêncio. Faça uma última frase curta oferecendo repetir a pergunta ou retornar depois. Não presuma resposta nem compromisso; depois aguarde.";
 }
@@ -100,6 +108,12 @@ export class ConversationTurnGate {
       t.actionTaken = true;
       this.begin(now);
       return { kind: "correction", text };
+    }
+    if (t.hadAudio && !this.finishedCutSentence && sentenceLooksCut(t.text) && now - quietSince >= Math.min(this.firstMs, 1200)) {
+      this.finishedCutSentence = true; // uma vez por ligação
+      t.actionTaken = true;
+      this.begin(now);
+      return { kind: "finish_sentence", text: FINISH_SENTENCE_INSTRUCTION };
     }
     if (!t.hadAudio || (!expectsCustomerReply(t.text) && this.nudges !== 1) || this.nudges >= 2) return null;
     const delay = this.nudges === 0 ? this.firstMs : this.secondMs;

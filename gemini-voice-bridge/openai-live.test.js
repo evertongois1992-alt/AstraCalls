@@ -160,9 +160,25 @@ test("GPT-Live recebe as instruções da ligação (mesmo roteiro do Gemini) e o
   const session0 = socket.sent[0].session;
   assert.equal(session0.instructions, "IDIOMA (regra número um) INSTRUÇÕES DA LIGAÇÃO");
   assert.equal(session0.delegation.responses.instructions, "ROTEIRO COMPLETO");
-  assert.equal(session0.delegation.responses.reasoning.effort, "low");
+  assert.equal(session0.delegation.responses.reasoning.effort, "minimal");
   socket.server({ type: "session.started", session: { id: "live-test" } });
   const session = await pending;
   session.close();
+  socket.server({ type: "session.closed", usage: {} });
+});
+
+test("se o backend recusar o raciocínio mínimo, a sessão volta para low uma vez, sem derrubar a ligação", async () => {
+  const errors = [];
+  const pending = connectOpenAILive({ apiKey: key, liveInstructions: "X", callbacks: { onerror: e => errors.push(e) }, Socket: FakeSocket });
+  await new Promise(resolve => setImmediate(resolve));
+  const socket = FakeSocket.last;
+  socket.server({ type: "session.started", session: { id: "live-test" } });
+  const session = await pending;
+  socket.server({ type: "error", error: { code: "responses_validation_failed" } });
+  const update = socket.sent.find(e => e.type === "session.update");
+  assert.equal(update.session.delegation.responses.reasoning.effort, "low");
+  assert.equal(errors.length, 0);
+  socket.server({ type: "error", error: { code: "responses_validation_failed" } }); // de novo: aí desiste
+  assert.equal(errors.length, 1);
   socket.server({ type: "session.closed", usage: {} });
 });

@@ -109,7 +109,7 @@ test("os dois provedores recebem o mesmo jeito de falar: só português, sem fra
   for (const text of [backend, live]) {
     assert.match(text, /RESPOND UNMISTAKABLY IN BRAZILIAN PORTUGUESE/);
     assert.match(text, /nunca "hablando"/);
-    assert.match(text, /Nunca use frase de espera: "um momento"/);
+    assert.match(text, /Nunca use frase de espera, nem disfarçada: "um momento"/);
     assert.match(text, /Cumprimente uma vez só/);
     assert.match(text, /Nunca peça de novo o que a pessoa já respondeu/);
     assert.match(text, /diga só que é do Grupo Top/);
