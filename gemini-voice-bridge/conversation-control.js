@@ -43,6 +43,38 @@ export function silenceNudgeInstruction(number) {
   return "[CONTROLE_INTERNO] A cliente continua em silêncio. Faça uma última frase curta oferecendo repetir a pergunta ou retornar depois. Não presuma resposta nem compromisso; depois aguarde.";
 }
 
+// "Uhum", "sim", "tá" enquanto a IA fala é sinal de que a pessoa está ouvindo, não um pedido
+// para a IA parar. Só uma fala de verdade corta o áudio da IA.
+const BACKCHANNEL_WORDS = new Set(["uhum", "u-hum", "aham", "ahan", "hum", "hm", "mhm", "sim", "ta", "ok", "okay",
+  "certo", "entendi", "isso", "ah", "e", "a", "oi", "hmm", "uhm"]);
+export function isBackchannel(text) {
+  const ws = normalized(text).replace(/[^a-z\s-]/g, " ").split(/\s+/).filter(Boolean);
+  return !ws.length || (ws.length <= 3 && ws.every(w => BACKCHANNEL_WORDS.has(w)));
+}
+
+// 15/12 19h25 (OpenAI): a pessoa respondeu "também não consigo ainda essa semana, não" e a IA
+// ficou uns 20 s calada, até ela perguntar "tá aí?". A retomada antiga só cobria o silêncio da
+// cliente; aqui foi a IA que não respondeu. Este vigia pede a resposta quando a pessoa falou,
+// a IA não soltou áudio desde então e nada está em andamento (ferramenta ou backend).
+export const REPLY_STALL_MAX = 3;
+export function replyStallInstruction(lastUtterance) {
+  const said = String(lastUtterance || "").replace(/["“”<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 200);
+  return "[CONTROLE_INTERNO] A pessoa acabou de dizer" + (said ? ": \"" + said + "\"" : " algo") +
+    " e você ainda não respondeu. Responda agora a isso, curto e natural, seguindo o roteiro. Não comente este aviso.";
+}
+export function replyStallAction(state, { now = Date.now(), replyMs = 4000, drained = true, mediaReady = true,
+  pendingTools = 0, backendBusy = false } = {}) {
+  const spokeAt = Number(state.lastCustomerSpeechAt || 0);
+  if (!spokeAt || !mediaReady || !drained || pendingTools || backendBusy) return null;
+  if (!Number(state.lastAudioAt || 0) || Number(state.lastAudioAt) >= spokeAt) return null; // já respondeu
+  if (state.replyStallFor === spokeAt || (state.replyStalls || 0) >= REPLY_STALL_MAX) return null;
+  const quietSince = Math.max(spokeAt, Number(state.lastUserVoiceAt || 0));
+  if (now - quietSince < replyMs) return null;
+  state.replyStallFor = spokeAt;
+  state.replyStalls = (state.replyStalls || 0) + 1;
+  return { kind: "reply_stall", waitedMs: now - spokeAt, text: replyStallInstruction(state.lastUserUtterance) };
+}
+
 // Single conversation clock. generationComplete drains audio but only
 // turnComplete opens a window for a reminder. Noise never resets the budget.
 export class ConversationTurnGate {
