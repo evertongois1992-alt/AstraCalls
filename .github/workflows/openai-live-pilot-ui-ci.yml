@@ -1,0 +1,35 @@
+name: OpenAI Voice UI CI
+
+on:
+  push:
+    branches: [openai-live-pilot-ui]
+    paths:
+      - "client/**"
+      - ".github/workflows/openai-live-pilot-ui-ci.yml"
+
+concurrency:
+  group: openai-voice-ui-\${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Type-check
+        run: npx tsc -b
+      - name: Build
+        run: npm run build

@@ -71,13 +71,6 @@ export const TestCallsCard = () => {
   const [apiKey, setApiKey] = useState("");
   const [providerMessage, setProviderMessage] = useState("");
 
-  const refreshProviderStatus = async () => {
-    const d = await call("/test/providers");
-    setProviderStatus(d);
-    if (!d.openai_configured) setProvider("gemini");
-    return d as ProviderStatus;
-  };
-
   useEffect(() => {
     call("/test/scenarios")
       .then((d) => {
