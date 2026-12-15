@@ -147,7 +147,7 @@ export function connectOpenAILive({
         }
       },
       async waitForValidation() {
-        await new Promise(r => setTimeout(r, 1400));
+        await new Promise(r => setTimeout(r, 2500));
         if (validationError) throw validationError;
       },
       close() {
@@ -244,7 +244,7 @@ export function connectOpenAILive({
         emit({ serverContent: { outputTranscription: { text: event.delta } } });
       } else if (event.type === "session.output_audio.delta" && event.delta) {
         lastOutputAt = Date.now();
-        emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: event.delta, mimeType: "audio/pcm;rate=16000" } }] } });
+        emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: event.delta, mimeType: "audio/pcm;rate=16000" } }] } } });
         clearTimeout(audioIdle);
         audioIdle = setTimeout(finishAudio, AUDIO_IDLE_MS);
       } else if (event.type === "response.event") {

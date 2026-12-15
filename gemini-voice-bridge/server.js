@@ -166,7 +166,8 @@ function finishGuardedCall(callId, callState, outcome, code) {
   scheduleHangup(callId, outcome);
 }
 async function dispatchToolCall(callId, gemini, callState, fc, sourceTurn) {
-  if (active.get(callId)?.hangupScheduled || active.get(callId)?.callState !== callState) return;
+  const current = active.get(callId);
+  if (callState.closed || current?.hangupScheduled || (current && current.callState !== callState)) return;
   if (fc.id && callState.seenToolIds.has(fc.id)) return;
   if (fc.id) callState.seenToolIds.add(fc.id);
   callState.turnGate.pendingTools++;
