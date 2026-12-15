@@ -114,7 +114,7 @@ export function connectOpenAILive({
       const id = delegationId || "default";
       let group = toolGroups.get(id);
       if (!group) {
-        group = { id, calls: new Set(), outputs: new Set(), items: [], complete: false, continued: false };
+        group = { id, calls: new Set(), outputs: new Set(), items: [], complete: false, continued: false, createdAt: Date.now() };
         toolGroups.set(id, group);
       }
       return group;
@@ -127,7 +127,15 @@ export function connectOpenAILive({
       toolGroups.delete(group.id);
     };
 
+    const seenEventTypes = new Set();
     const adapter = {
+      // Backend trabalhando ou resposta calculada esperando virar áudio: a voz não está "travada".
+      isBusy() {
+        const now = Date.now();
+        // Um grupo esquecido (backend que nunca respondeu) não pode calar o vigia para sempre.
+        return [...toolGroups.values()].some(g => now - g.createdAt < 15000)
+          || Boolean(awaitingAudioSince && now - awaitingAudioSince < 8000);
+      },
       sendRealtimeInput({ audio, text }) {
         if (closing) return;
         if (audio?.data) {
@@ -269,6 +277,13 @@ export function connectOpenAILive({
         return;
       }
       if (closing || probe) return;
+      // Eventos que a ponte não usa ficam registrados uma vez por ligação, para os testes
+      // mostrarem o que a OpenAI fez num silêncio (pausa, retomada etc.).
+      if (event.type === "session.paused" || event.type === "session.resumed") console.warn("OpenAI:", event.type);
+      else if (event.type && !seenEventTypes.has(event.type) && !/(delta|response\.event|appended|updated)$/.test(event.type)) {
+        seenEventTypes.add(event.type);
+        console.log("OpenAI evento:", event.type);
+      }
 
       if (event.type === "session.input_transcript.delta" && event.delta) {
         lastInputAt = Date.now();

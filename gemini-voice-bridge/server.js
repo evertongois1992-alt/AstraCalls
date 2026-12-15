@@ -11,7 +11,7 @@ import { getVoiceFunctionDeclarations, executeVoiceFunction, findCustomersByPhon
 import { buildSystemInstruction, buildOpening, buildLiveInstructions, BACKEND_VOICE_FORMAT, withinCallingHours, displayName, CALL_OUTCOMES } from "./call-script.js";
 import { assistantName, isFarewell, outcomeWithoutEndCall } from "./voice-style.js";
 import { appendUserTranscript, appendModelTranscript, checkModelSpeech, checkModelStyle, allowedPaymentOptions } from "./rules.js";
-import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling, inboundMediaReady, expectsCustomerReply } from "./conversation-control.js";
+import { pcmLooksLikeSpeech, ConversationTurnGate, investigationScheduling, inboundMediaReady, expectsCustomerReply, isBackchannel, replyStallAction } from "./conversation-control.js";
 import { createCapacity } from "./capacity.js";
 import { parseTestPhones, isTestPhone, maskPhone, listScenarios, planTestOutbound } from "./test-mode.js";
 
@@ -41,6 +41,8 @@ const GEMINI_THINKING_CONFIG = GEMINI_MODEL.includes("gemini-4-live") ? { thinki
 // 15/12: com 1,2 s a ponte "acordava" a IA enquanto a cliente ainda pensava numa pergunta de dinheiro.
 const SILENCE_NUDGE_FIRST_MS = Math.max(800, Math.min(6000, Number(process.env.SILENCE_NUDGE_FIRST_MS || 3000)));
 const SILENCE_NUDGE_SECOND_MS = Math.max(1500, Math.min(8000, Number(process.env.SILENCE_NUDGE_SECOND_MS || 4500)));
+// Quanto tempo a IA pode ficar calada depois que a pessoa falou antes de o vigia pedir a resposta.
+const REPLY_STALL_MS = Math.max(2500, Math.min(10000, Number(process.env.REPLY_STALL_MS || 4000)));
 // Fim de fala do Gemini (opcional, para teste de demora): END_SENSITIVITY_HIGH responde mais cedo.
 const GEMINI_END_SENSITIVITY = ["END_SENSITIVITY_HIGH", "END_SENSITIVITY_LOW"].includes(process.env.GEMINI_END_SENSITIVITY) ? process.env.GEMINI_END_SENSITIVITY : null;
 const GEMINI_SILENCE_MS = Number(process.env.GEMINI_SILENCE_MS) >= 200 && Number(process.env.GEMINI_SILENCE_MS) <= 2000 ? Number(process.env.GEMINI_SILENCE_MS) : null;
@@ -344,7 +346,9 @@ async function runCall(callId, meta = {}) {
           appendUserTranscript(callState, message.serverContent.inputTranscription.text);
           if (!callState.userTurnEcho) {
             markUserActivity(callState, callState.lastValidUserTurn);
-            if (useOpenAI && wasModelSpeaking) { callState.turnGate.interrupt(); playout.interrupt(); }
+            callState.lastCustomerSpeechAt = Date.now();
+            // "Uhum"/"sim" enquanto a IA fala não corta a IA; só uma fala de verdade corta.
+            if (useOpenAI && wasModelSpeaking && !isBackchannel(callState.userTurnText)) { callState.turnGate.interrupt(); playout.interrupt(); }
           }
           if ((callState.echoCount || 0) > echoBefore) console.warn("Eco provável descartado (a voz da IA voltou pela linha), chamada", callId);
         }
@@ -428,6 +432,20 @@ async function runCall(callId, meta = {}) {
           mediaReady,
           lastPlaybackAt: callState.lastAssistantPlaybackAt
         });
+        const stall = action ? null : replyStallAction(callState, {
+          now,
+          replyMs: REPLY_STALL_MS,
+          drained: playout.finished && !playout.playing && playout.queue.length === 0 && astra.bufferedAmount === 0,
+          mediaReady,
+          pendingTools: callState.turnGate.pendingTools,
+          backendBusy: Boolean(gemini.isBusy?.())
+        });
+        if (stall) {
+          try {
+            gemini.sendRealtimeInput({ text: stall.text });
+            console.warn("[LATENCIA] IA sem responder", stall.waitedMs, "ms depois da fala da pessoa; pedi a resposta. Chamada", callId);
+          } catch (err) { console.warn("Falha no vigia de resposta:", String(err.message || err).slice(0, 180)); }
+        }
         if (action) {
           try {
             gemini.sendRealtimeInput({ text: action.text });

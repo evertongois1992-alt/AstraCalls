@@ -182,3 +182,20 @@ test("se o backend recusar o raciocínio mínimo, a sessão volta para low uma v
   assert.equal(errors.length, 1);
   socket.server({ type: "session.closed", usage: {} });
 });
+
+test("backend em andamento conta como ocupado; áudio da voz libera o vigia de resposta", async () => {
+  const pending = connectOpenAILive({ apiKey: key, Socket: FakeSocket, callbacks: { onmessage() {} } });
+  await new Promise(resolve => setImmediate(resolve));
+  const socket = FakeSocket.last;
+  socket.server({ type: "session.started", session: { id: "live-test" } });
+  const session = await pending;
+  assert.equal(session.isBusy(), false);
+  socket.server({ type: "response.event", delegation_id: "d1", event: { type: "response.created" } });
+  assert.equal(session.isBusy(), true);
+  socket.server({ type: "response.event", delegation_id: "d1", event: { type: "response.completed" } });
+  assert.equal(session.isBusy(), true); // resposta pronta esperando virar áudio
+  socket.server({ type: "session.output_audio.delta", delta: Buffer.alloc(320).toString("base64") });
+  assert.equal(session.isBusy(), false);
+  session.close();
+  socket.server({ type: "session.closed", usage: {} });
+});
